@@ -354,11 +354,48 @@ func (s *Store) ResolveRetry(id string) error {
 	if n == 0 {
 		return fmt.Errorf("task %s has no open input", id)
 	}
+	// Status prints the parent id when a child needs input. Resuming that parent
+	// must resume those children too. Closing only the input row leaves the child
+	// at needs_input with nothing for a later retry to find.
+	rows, err := tx.Query(`SELECT id, status FROM subtasks WHERE parent_id = ? AND needs_input = 1`, id)
+	if err != nil {
+		return err
+	}
+	type blockedChild struct{ id, status string }
+	var children []blockedChild
+	for rows.Next() {
+		var child blockedChild
+		if err := rows.Scan(&child.id, &child.status); err != nil {
+			rows.Close()
+			return err
+		}
+		children = append(children, child)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
 	var status string
 	if err := tx.QueryRow(`SELECT status FROM parents WHERE id = ?`, id).Scan(&status); err != nil {
 		return err
 	}
 	now := Now()
+	for _, child := range children {
+		mergeRequested := 0
+		childStatus := child.status
+		if childStatus == "merge_pending" {
+			mergeRequested = 1
+		} else {
+			childStatus = "running"
+		}
+		if _, err := tx.Exec(`UPDATE subtasks SET needs_input = 0, merge_requested = ?, status = ?, updated_at = ? WHERE id = ?`,
+			mergeRequested, childStatus, now, child.id); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`UPDATE input_requests SET status = 'resolved', response = 'retry', resolved_at = ?
 		WHERE parent_id = ? AND status = 'open'`, now, id); err != nil {
 		return err
@@ -366,7 +403,7 @@ func (s *Store) ResolveRetry(id string) error {
 	mergeRequested := 0
 	if status == "merge_pending" {
 		mergeRequested = 1
-	} else {
+	} else if status != "complete" {
 		status = "running"
 	}
 	if _, err := tx.Exec(`UPDATE parents SET needs_input = 0, merge_requested = ?, status = ?, updated_at = ? WHERE id = ?`,

@@ -152,9 +152,15 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 	}
 	landing, err := gitx.PrepareLanding(repo, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		return blockSub(st, sub, "merge", "merge", "merge conflict", err.Error())
-	}
-	if err != nil {
+		if cfg.ConflictPolicy == "rework" {
+			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, sub, tip)
+			if err != nil {
+				return err
+			}
+		} else {
+			return blockSub(st, sub, "merge", "merge", "merge conflict", err.Error())
+		}
+	} else if err != nil {
 		return err
 	}
 	tip2, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
@@ -460,7 +466,9 @@ func runParentCheck(ctx context.Context, st *store.Store, repo string, task stor
 	if err != nil {
 		return err
 	}
-	if n > retryLimit(st, task.ID) {
+	// Count is taken before insert. A limit of 0 matches phase retries: the first
+	// failure already exceeds the allowance, so no corrective is created.
+	if n >= retryLimit(st, task.ID) {
 		return blockSub(st, sub, "parent_check", "parent_check", "corrective retry limit exhausted", evidence)
 	}
 	if key == sub.Key {
@@ -507,6 +515,66 @@ func runParentCheck(ctx context.Context, st *store.Store, repo string, task stor
 		return err
 	}
 	return errBlocked
+}
+
+// reworkSubtaskConflict replays the subtask candidate onto expected and runs the
+// rework command in the conflicted merge worktree. The returned commit's first
+// parent is expected.
+func reworkSubtaskConflict(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, expected string) (string, error) {
+	if len(cfg.Commands.Rework) == 0 {
+		return "", blockSub(st, sub, "rework", "rework", "rework command is not configured", "")
+	}
+	wt := paths.Worktree(repo, "merge-"+sub.ID)
+	if err := gitx.EnsureDetached(repo, wt, expected); err != nil {
+		return "", err
+	}
+	if err := gitx.CherryPick(wt, sub.CandidateCommit); err != nil {
+		err = runUntil(ctx, func() error {
+			return runSubtaskConflictRework(ctx, st, repo, task, cfg, sub, wt)
+		})
+		if err != nil {
+			_ = gitx.CherryPickAbort(wt)
+			return "", err
+		}
+	}
+	return gitx.Head(wt)
+}
+
+func runSubtaskConflictRework(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, worktree string) error {
+	phaseID, err := st.BeginPhaseSub(task.ID, sub.ID, "rework", "")
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Rework, subEnv(task, sub, sub.CandidateCommit))
+	if err != nil {
+		evidence := trim(out + "\n" + err.Error())
+		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
+		n, nerr := st.FailedCountSub(sub.ID, "rework")
+		if nerr != nil {
+			return nerr
+		}
+		if n > retryLimit(st, sub.ParentID) {
+			return blockSub(st, sub, "rework", "rework", "rework exhausted", evidence)
+		}
+		log.Printf("subtask %s rework failed (%d), retrying", sub.ID, n)
+		return errRetry
+	}
+	dirty, err := gitx.Dirty(worktree)
+	if err != nil {
+		_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+		return err
+	}
+	if dirty {
+		if err := gitx.CommitAll(worktree, commitMessage("rework "+sub.Prompt)); err != nil {
+			_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+			return err
+		}
+	}
+	head, err := gitx.Head(worktree)
+	if err != nil {
+		return err
+	}
+	return st.FinishPhase(phaseID, "passed", head, "reworked "+head+"\n"+trim(out), "", tokens)
 }
 
 func retryOrBlockSub(st *store.Store, sub store.Subtask, phase, summary, evidence string) error {

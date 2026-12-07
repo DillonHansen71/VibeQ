@@ -201,6 +201,54 @@ func TestCorrectiveSubtask(t *testing.T) {
 	}
 }
 
+func TestParentCheckRetryLimitZero(t *testing.T) {
+	exitIfChild()
+	repo := initRepo(t)
+	logOnFail(t, repo)
+	writeRouteConfig(t, repo, "if grep -q fixed api.txt && test -f ui.txt; then exit 0; fi; echo VIBEQ_FIX=api; exit 1")
+	cfg, err := config.Load(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.RetryLimit = 0
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "--branch", "main", notifyPrompt)
+	runWorker(t, repo, false)
+	api := subByKey(t, taskNamed(t, snap(t, repo), "notification"), "api")
+	run(t, repo, "merge", api.ID)
+	runWorker(t, repo, false)
+	tip := git(t, repo, "rev-parse", "refs/heads/main")
+	ui := subByKey(t, taskNamed(t, snap(t, repo), "notification"), "ui")
+	run(t, repo, "merge", ui.ID)
+	runWorker(t, repo, false)
+
+	if git(t, repo, "rev-parse", "refs/heads/main") != tip {
+		t.Fatal("retry limit moved the branch")
+	}
+	got := snap(t, repo)
+	task := taskNamed(t, got, "notification")
+	if task.Status == "complete" {
+		t.Fatal("parent completed without a passing check")
+	}
+	for _, sub := range task.Subtasks {
+		if sub.Corrective || strings.Contains(sub.Key, "fix") {
+			t.Fatalf("retry limit 0 created %s", sub.Key)
+		}
+	}
+	ui = subByKey(t, task, "ui")
+	if ui.Status == "complete" || !ui.NeedsInput {
+		t.Fatalf("parent check did not need input: %+v", ui)
+	}
+	if openInput(t, got, task.ID).Summary != "corrective retry limit exhausted" {
+		t.Fatalf("summary %q", openInput(t, got, task.ID).Summary)
+	}
+	if git(t, repo, "show", tip+":api.txt") != "v1" {
+		t.Fatal("landed api file changed")
+	}
+}
+
 func TestRouteResumeDoesNotDuplicate(t *testing.T) {
 	exitIfChild()
 	repo := initRepo(t)

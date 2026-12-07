@@ -123,6 +123,90 @@ func TestReworkExhausted(t *testing.T) {
 	}
 }
 
+func TestRetryParentResumesSpecialist(t *testing.T) {
+	exitIfChild()
+	repo := initRepo(t)
+	logOnFail(t, repo)
+	cfg := config.Default()
+	cfg.RetryLimit = 0
+	cfg.Commands.Review = []string{"true"}
+	cfg.Commands.Acceptance = []string{"true"}
+	cfg.Profiles = []config.Profile{
+		{Name: "server-logic", Harness: "codex", Model: "sol", Effort: "high", Work: []string{"/no/such/vibeq-specialist"}},
+		{Name: "frontend-web", Harness: "claude", Model: "sonnet", Effort: "low", Work: []string{"sh", "-c", "printf 'ui\\n' > ui.txt"}},
+	}
+	raw := []byte(`{"deliverables":[
+		{"key":"api","profile":"server-logic","prompt":"save preferences through the API","check":"true"},
+		{"key":"ui","profile":"frontend-web","prompt":"notification preferences page","check":"test -s ui.txt"}
+	],"parent_check":"true"}`)
+	path := filepath.Join(repo, "route.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Commands.Route = []string{"cat", path}
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "--branch", "main", "Add a notification preferences page and save the settings through the API")
+	runWorker(t, repo, false)
+
+	task := taskNamed(t, snap(t, repo), "notification")
+	if !task.NeedsInput {
+		t.Fatal("status would not show the parent as needing input")
+	}
+	api := subByKey(t, task, "api")
+	ui := subByKey(t, task, "ui")
+	if !api.NeedsInput {
+		t.Fatalf("missing specialist did not need input: %+v", api)
+	}
+	if ui.Status != "merge_pending" {
+		t.Fatalf("sibling status %s", ui.Status)
+	}
+	failed := failedPhaseCount(api, "work")
+	if failed < 1 {
+		t.Fatal("specialist did not run")
+	}
+	run(t, repo, "retry", task.ID)
+
+	task = taskNamed(t, snap(t, repo), "notification")
+	api = subByKey(t, task, "api")
+	ui = subByKey(t, task, "ui")
+	if api.NeedsInput || api.Status != "running" {
+		t.Fatalf("parent retry did not resume the child: %+v", api)
+	}
+	if task.NeedsInput {
+		t.Fatal("parent still needs input after retry")
+	}
+	if ui.Status != "merge_pending" || ui.NeedsInput {
+		t.Fatalf("parent retry changed the sibling: %+v", ui)
+	}
+	runWorker(t, repo, false)
+	task = taskNamed(t, snap(t, repo), "notification")
+	api = subByKey(t, task, "api")
+	if !api.NeedsInput || failedPhaseCount(api, "work") <= failed {
+		t.Fatalf("resumed specialist did not run again: %+v failed %d", api, failedPhaseCount(api, "work"))
+	}
+	if openInput(t, snap(t, repo), task.ID).Summary == "" {
+		t.Fatal("resumed specialist left no open input")
+	}
+	run(t, repo, "retry", api.ID)
+	runWorker(t, repo, false)
+	api = subByKey(t, taskNamed(t, snap(t, repo), "notification"), "api")
+	if failedPhaseCount(api, "work") <= failed+1 {
+		t.Fatalf("subtask retry did not run the specialist: %+v", api)
+	}
+}
+
+func failedPhaseCount(sub store.Subtask, phase string) int {
+	n := 0
+	for _, p := range sub.Phases {
+		if p.Phase == phase && p.Status == "failed" {
+			n++
+		}
+	}
+	return n
+}
+
 func TestUnavailableSpecialistSiblingContinues(t *testing.T) {
 	exitIfChild()
 	repo := initRepo(t)
@@ -172,6 +256,113 @@ func TestUnavailableSpecialistSiblingContinues(t *testing.T) {
 	}
 	if git(t, repo, "show", "refs/heads/main:ui.txt") != "ui" {
 		t.Fatal("sibling did not land")
+	}
+}
+
+func subtaskConflictRepo(t *testing.T, policy, rework string) (string, string) {
+	t.Helper()
+	repo := initRepo(t)
+	logOnFail(t, repo)
+	cfg := config.Default()
+	cfg.RetryLimit = 0
+	cfg.ConflictPolicy = policy
+	cfg.Commands.Review = []string{"true"}
+	cfg.Commands.Acceptance = []string{"true"}
+	if rework != "" {
+		cfg.Commands.Rework = []string{"sh", "-c", rework}
+	}
+	cfg.Profiles = []config.Profile{
+		{Name: "server-logic", Harness: "codex", Model: "sol", Effort: "high", Work: []string{"sh", "-c", "printf 'task\\n' > README.md"}},
+		{Name: "frontend-web", Harness: "claude", Model: "sonnet", Effort: "low", Work: []string{"sh", "-c", "printf 'ui\\n' > ui.txt"}},
+	}
+	raw := []byte(`{"deliverables":[
+		{"key":"api","profile":"server-logic","prompt":"rewrite the readme through the API","check":"true"},
+		{"key":"ui","profile":"frontend-web","prompt":"notification preferences page","check":"test -s ui.txt"}
+	],"parent_check":"true"}`)
+	path := filepath.Join(repo, "route.json")
+	if err := os.WriteFile(path, raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Commands.Route = []string{"cat", path}
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "--branch", "main", "Add a notification preferences page and save the settings through the API")
+	runWorker(t, repo, false)
+	task := taskNamed(t, snap(t, repo), "notification")
+	api := subByKey(t, task, "api")
+	ui := subByKey(t, task, "ui")
+	if api.Status != "merge_pending" || api.CandidateCommit == "" {
+		t.Fatalf("api was not ready to merge: %+v", api)
+	}
+	if ui.Status != "merge_pending" {
+		t.Fatalf("ui status %s", ui.Status)
+	}
+	side := filepath.Join(t.TempDir(), "side")
+	git(t, repo, "worktree", "add", side, "main")
+	if err := os.WriteFile(filepath.Join(side, "README.md"), []byte("moved\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, side, "add", "README.md")
+	git(t, side, "commit", "-m", "move readme")
+	git(t, side, "switch", "--detach")
+	return repo, side
+}
+
+func TestSubtaskConflictNeedsInput(t *testing.T) {
+	exitIfChild()
+	repo, side := subtaskConflictRepo(t, "needs_input", "")
+	tip := git(t, repo, "rev-parse", "refs/heads/main")
+	dirty := filepath.Join(side, "local.txt")
+	if err := os.WriteFile(dirty, []byte("keep me\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	api := subByKey(t, taskNamed(t, snap(t, repo), "notification"), "api")
+	run(t, repo, "merge", api.ID)
+	runWorker(t, repo, false)
+
+	if git(t, repo, "rev-parse", "refs/heads/main") != tip {
+		t.Fatal("subtask conflict moved the branch")
+	}
+	body, err := os.ReadFile(dirty)
+	if err != nil || string(body) != "keep me\n" {
+		t.Fatalf("subtask conflict changed the checkout: %v %q", err, body)
+	}
+	got := snap(t, repo)
+	task := taskNamed(t, got, "notification")
+	api = subByKey(t, task, "api")
+	if api.Status == "complete" || !api.NeedsInput {
+		t.Fatalf("subtask conflict did not need input: %+v", api)
+	}
+	if openInput(t, got, task.ID).Summary != "merge conflict" {
+		t.Fatalf("summary %q", openInput(t, got, task.ID).Summary)
+	}
+	if git(t, repo, "show", tip+":README.md") != "moved" {
+		t.Fatal("target tree changed")
+	}
+}
+
+func TestSubtaskConflictRework(t *testing.T) {
+	exitIfChild()
+	repo, _ := subtaskConflictRepo(t, "rework", "printf 'resolved\\n' > README.md")
+	tip := git(t, repo, "rev-parse", "refs/heads/main")
+	api := subByKey(t, taskNamed(t, snap(t, repo), "notification"), "api")
+	run(t, repo, "merge", api.ID)
+	runWorker(t, repo, false)
+
+	landed := git(t, repo, "rev-parse", "refs/heads/main")
+	if landed == tip {
+		t.Fatal("subtask rework did not land")
+	}
+	if parent(t, repo, landed) != tip {
+		t.Fatal("subtask rework did not land on the moved tip")
+	}
+	if git(t, repo, "show", landed+":README.md") != "resolved" {
+		t.Fatalf("readme = %q", git(t, repo, "show", landed+":README.md"))
+	}
+	api = subByKey(t, taskNamed(t, snap(t, repo), "notification"), "api")
+	if api.Status != "complete" || api.LandingCommit != landed {
+		t.Fatalf("after subtask rework: %+v", api)
 	}
 }
 
