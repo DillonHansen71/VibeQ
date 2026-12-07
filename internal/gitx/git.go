@@ -208,6 +208,37 @@ func PrepareLanding(repo, candidate, expected, mergeWorktree string) (string, er
 	return Head(mergeWorktree)
 }
 
+// NudgeBranch adds a commit with the same tree as the current tip and moves
+// the branch to it only if the tip has not changed.
+func NudgeBranch(repo, branch, message string) error {
+	ref := "refs/heads/" + branch
+	tip, err := RevParse(repo, ref)
+	if err != nil {
+		return err
+	}
+	tree, err := run(git(repo, "rev-parse", tip+"^{tree}"))
+	if err != nil {
+		return err
+	}
+	commit, err := run(git(repo, "commit-tree", tree, "-p", tip, "-m", message))
+	if err != nil {
+		return err
+	}
+	return UpdateRefCAS(repo, branch, commit, tip)
+}
+
+// FetchBranch updates destRef from url's branch. destRef is a full ref such as refs/remotes/vibeq/main.
+func FetchBranch(repo, url, branch, destRef string) error {
+	_, err := run(git(repo, "fetch", "--no-tags", url, "+refs/heads/"+branch+":"+destRef))
+	return err
+}
+
+// PushBranch publishes branch to the same branch name at url.
+func PushBranch(repo, url, branch string) error {
+	_, err := run(git(repo, "push", url, "refs/heads/"+branch+":refs/heads/"+branch))
+	return err
+}
+
 // UpdateRefCAS moves branch only when its current tip is still old.
 func UpdateRefCAS(repo, branch, next, old string) error {
 	ref := "refs/heads/" + branch

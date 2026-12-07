@@ -37,9 +37,43 @@ type Parent struct {
 	LandingCommit   string `json:"landing_commit,omitempty"`
 	NeedsInput      bool   `json:"needs_input"`
 	MergeRequested  bool   `json:"merge_requested"`
+	Routed          bool   `json:"routed"`
 	ConfigSnapshot  string `json:"-"`
 	CreatedAt       string `json:"created_at"`
 	UpdatedAt       string `json:"updated_at"`
+}
+
+// Subtask is one deliverable of a parent. A childless parent has none.
+type Subtask struct {
+	ID              string         `json:"id"`
+	ParentID        string         `json:"parent_id"`
+	Key             string         `json:"key"`
+	Deliverable     string         `json:"deliverable"`
+	Prompt          string         `json:"prompt"`
+	Profile         string         `json:"profile"`
+	Harness         string         `json:"harness"`
+	Model           string         `json:"model"`
+	Effort          string         `json:"effort"`
+	Status          string         `json:"status"`
+	BaseCommit      string         `json:"base_commit,omitempty"`
+	CandidateCommit string         `json:"candidate_commit,omitempty"`
+	LandingCommit   string         `json:"landing_commit,omitempty"`
+	CheckText       string         `json:"check_text,omitempty"`
+	Corrects        string         `json:"corrects,omitempty"`
+	Required        bool           `json:"required"`
+	Corrective      bool           `json:"corrective"`
+	Held            bool           `json:"held"`
+	NeedsInput      bool           `json:"needs_input"`
+	MergeRequested  bool           `json:"merge_requested"`
+	DependsOn       []string       `json:"depends_on,omitempty"`
+	CreatedAt       string         `json:"created_at"`
+	UpdatedAt       string         `json:"updated_at"`
+	Phases          []PhaseAttempt `json:"phases,omitempty"`
+}
+
+type Dependency struct {
+	SubtaskID string `json:"subtask_id"`
+	DependsOn string `json:"depends_on"`
 }
 
 type Criterion struct {
@@ -80,6 +114,7 @@ type InputRequest struct {
 type MergeAttempt struct {
 	ID             string `json:"id"`
 	ParentID       string `json:"parent_id"`
+	SubtaskID      string `json:"subtask_id,omitempty"`
 	Branch         string `json:"branch"`
 	ExpectedCommit string `json:"expected_commit"`
 	LandingCommit  string `json:"landing_commit"`
@@ -90,14 +125,41 @@ type MergeAttempt struct {
 
 type Task struct {
 	Parent
-	Phases   []PhaseAttempt `json:"phases"`
-	Criteria []Criterion    `json:"criteria"`
+	Phases       []PhaseAttempt `json:"phases"`
+	Criteria     []Criterion    `json:"criteria"`
+	Subtasks     []Subtask      `json:"subtasks,omitempty"`
+	Dependencies []Dependency   `json:"dependencies,omitempty"`
+}
+
+type Schedule struct {
+	ID             string `json:"id"`
+	Name           string `json:"name"`
+	Prompt         string `json:"prompt"`
+	TargetBranch   string `json:"target_branch"`
+	Mode           string `json:"mode"`
+	Timezone       string `json:"timezone"`
+	MissedRun      string `json:"missed_run"`
+	NextRun        string `json:"next_run"`
+	ActiveParentID string `json:"active_parent_id,omitempty"`
+	CreatedAt      string `json:"created_at"`
+}
+
+type PullRequest struct {
+	ID         string `json:"id"`
+	ParentID   string `json:"parent_id"`
+	Remote     string `json:"remote"`
+	BaseBranch string `json:"base_branch"`
+	HeadBranch string `json:"head_branch"`
+	HeadCommit string `json:"head_commit"`
+	Commits    string `json:"commits"`
+	CreatedAt  string `json:"created_at"`
 }
 
 type Snapshot struct {
 	Tasks  []Task         `json:"tasks"`
 	Inputs []InputRequest `json:"inputs"`
 	Merges []MergeAttempt `json:"merges"`
+	PRs    []PullRequest  `json:"prs,omitempty"`
 }
 
 func Open(repo string) (*Store, error) {
@@ -142,6 +204,11 @@ func (s *Store) migrate() error {
 			continue
 		}
 		if _, err := s.db.Exec(stmt); err != nil {
+			return fmt.Errorf("migrate: %w", err)
+		}
+	}
+	for _, stmt := range alters {
+		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
 			return fmt.Errorf("migrate: %w", err)
 		}
 	}
@@ -193,7 +260,13 @@ func (s *Store) ListParents() ([]Parent, error) {
 
 func (s *Store) NextActionable() (Parent, bool, error) {
 	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents
-		WHERE status IN ('queued', 'running') AND needs_input = 0
+		WHERE status IN ('queued', 'running') AND (
+			needs_input = 0
+			OR id IN (
+				SELECT parent_id FROM subtasks
+				WHERE status IN ('queued', 'running', 'rework') AND needs_input = 0 AND held = 0
+			)
+		)
 		ORDER BY created_at LIMIT 1`)
 	p, err := scanParent(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -246,21 +319,29 @@ func (s *Store) RequestMerge(id string) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
-		p, err := s.GetParent(id)
-		if err != nil {
-			return fmt.Errorf("task %s not found", id)
-		}
+	if n > 0 {
+		return nil
+	}
+	p, err := s.GetParent(id)
+	if err == nil {
 		if p.NeedsInput {
 			return fmt.Errorf("task %s needs input; retry it", id)
 		}
 		return fmt.Errorf("task %s is %s", id, p.Status)
 	}
-	return nil
+	if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	return s.requestSubtaskMerge(id)
 }
 
 // ResolveRetry closes open input and lets the worker resume the blocked transition.
 func (s *Store) ResolveRetry(id string) error {
+	if _, err := s.GetSubtask(id); err == nil {
+		return s.resolveSubtaskRetry(id)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -347,6 +428,28 @@ func (s *Store) FinishPhase(id, status, commitID, evidence, criteriaHash string,
 	return err
 }
 
+func (s *Store) RecordPhaseSub(subtaskID string, p PhaseAttempt) error {
+	now := Now()
+	if p.ID == "" {
+		p.ID = NewID()
+	}
+	if p.StartedAt == "" {
+		p.StartedAt = now
+	}
+	if p.FinishedAt == "" {
+		p.FinishedAt = now
+	}
+	var tok any
+	if p.Tokens != nil {
+		tok = *p.Tokens
+	}
+	_, err := s.db.Exec(`INSERT INTO phase_attempts (
+		id, parent_id, subtask_id, phase, status, criteria_hash, commit_id, evidence, tokens, started_at, finished_at
+	) VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?)`,
+		p.ID, p.ParentID, subtaskID, p.Phase, p.Status, p.CriteriaHash, p.CommitID, p.Evidence, tok, p.StartedAt, p.FinishedAt)
+	return err
+}
+
 func (s *Store) RecordPhase(p PhaseAttempt) error {
 	now := Now()
 	if p.ID == "" {
@@ -371,14 +474,14 @@ func (s *Store) RecordPhase(p PhaseAttempt) error {
 
 func (s *Store) PhasePassed(parentID, phase string) (bool, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM phase_attempts WHERE parent_id = ? AND phase = ? AND status = 'passed'`, parentID, phase).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL AND phase = ? AND status = 'passed'`, parentID, phase).Scan(&n)
 	return n > 0, err
 }
 
 func (s *Store) PassedCommit(parentID, phase string) (string, bool, error) {
 	var commit string
 	err := s.db.QueryRow(`SELECT commit_id FROM phase_attempts
-		WHERE parent_id = ? AND phase = ? AND status = 'passed' AND commit_id IS NOT NULL
+		WHERE parent_id = ? AND subtask_id IS NULL AND phase = ? AND status = 'passed' AND commit_id IS NOT NULL
 		ORDER BY finished_at DESC LIMIT 1`, parentID, phase).Scan(&commit)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
@@ -391,14 +494,14 @@ func (s *Store) PassedCommit(parentID, phase string) (string, bool, error) {
 
 func (s *Store) FailedCount(parentID, phase string) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM phase_attempts WHERE parent_id = ? AND phase = ? AND status = 'failed'`, parentID, phase).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL AND phase = ? AND status = 'failed'`, parentID, phase).Scan(&n)
 	return n, err
 }
 
 func (s *Store) HasPassingEvidence(parentID, phase, commit, hash string) (bool, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM phase_attempts
-		WHERE parent_id = ? AND phase = ? AND status = 'passed' AND commit_id = ? AND criteria_hash = ?`,
+		WHERE parent_id = ? AND subtask_id IS NULL AND phase = ? AND status = 'passed' AND commit_id = ? AND criteria_hash = ?`,
 		parentID, phase, commit, hash).Scan(&n)
 	return n > 0, err
 }
@@ -406,7 +509,7 @@ func (s *Store) HasPassingEvidence(parentID, phase, commit, hash string) (bool, 
 func (s *Store) Phases(parentID string) ([]PhaseAttempt, error) {
 	rows, err := s.db.Query(`SELECT id, parent_id, phase, status, IFNULL(criteria_hash, ''), IFNULL(commit_id, ''),
 		IFNULL(evidence, ''), tokens, started_at, IFNULL(finished_at, '')
-		FROM phase_attempts WHERE parent_id = ? ORDER BY started_at`, parentID)
+		FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL ORDER BY started_at`, parentID)
 	if err != nil {
 		return nil, err
 	}
@@ -481,14 +584,14 @@ func (s *Store) CreateMergeAttempt(a MergeAttempt) error {
 	}
 	_, err := s.db.Exec(`INSERT INTO merge_attempts (
 		id, parent_id, subtask_id, branch, expected_commit, landing_commit, status, created_at
-	) VALUES (?, ?, NULL, ?, ?, ?, ?, ?)`,
-		a.ID, a.ParentID, a.Branch, a.ExpectedCommit, a.LandingCommit, a.Status, a.CreatedAt)
+	) VALUES (?, ?, NULLIF(?, ''), ?, ?, ?, ?, ?)`,
+		a.ID, a.ParentID, a.SubtaskID, a.Branch, a.ExpectedCommit, a.LandingCommit, a.Status, a.CreatedAt)
 	return err
 }
 
 func (s *Store) OpenMergeAttempt(parentID string) (*MergeAttempt, error) {
-	row := s.db.QueryRow(`SELECT id, parent_id, branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')
-		FROM merge_attempts WHERE parent_id = ? AND status = 'open' ORDER BY created_at LIMIT 1`, parentID)
+	row := s.db.QueryRow(`SELECT `+mergeCols+`
+		FROM merge_attempts WHERE parent_id = ? AND subtask_id IS NULL AND status = 'open' ORDER BY created_at LIMIT 1`, parentID)
 	a, err := scanMerge(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -500,7 +603,7 @@ func (s *Store) OpenMergeAttempt(parentID string) (*MergeAttempt, error) {
 }
 
 func (s *Store) OpenMergeAttempts() ([]MergeAttempt, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')
+	rows, err := s.db.Query(`SELECT ` + mergeCols + `
 		FROM merge_attempts WHERE status = 'open' ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -518,7 +621,7 @@ func (s *Store) OpenMergeAttempts() ([]MergeAttempt, error) {
 }
 
 func (s *Store) ListMergeAttempts() ([]MergeAttempt, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')
+	rows, err := s.db.Query(`SELECT ` + mergeCols + `
 		FROM merge_attempts ORDER BY created_at`)
 	if err != nil {
 		return nil, err
@@ -648,13 +751,25 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		if err != nil {
 			return Snapshot{}, err
 		}
-		snap.Tasks = append(snap.Tasks, Task{Parent: p, Phases: phases, Criteria: criteria})
+		subs, err := s.ListSubtasks(p.ID)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		deps, err := s.ListDependencies(p.ID)
+		if err != nil {
+			return Snapshot{}, err
+		}
+		snap.Tasks = append(snap.Tasks, Task{Parent: p, Phases: phases, Criteria: criteria, Subtasks: subs, Dependencies: deps})
 	}
 	snap.Inputs, err = s.ListOpenInputs()
 	if err != nil {
 		return Snapshot{}, err
 	}
 	snap.Merges, err = s.ListMergeAttempts()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap.PRs, err = s.ListPRs()
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -691,15 +806,18 @@ type scanner interface {
 
 const parentCols = `id, prompt, mode, target_branch, status, profile, base_commit,
 	IFNULL(candidate_commit, ''), IFNULL(landing_commit, ''), needs_input, merge_requested,
-	config_snapshot, created_at, updated_at`
+	config_snapshot, created_at, updated_at, routed`
+
+const mergeCols = `id, parent_id, IFNULL(subtask_id, ''), branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')`
 
 func scanParent(row scanner) (Parent, error) {
 	var p Parent
-	var needs, merge int
+	var needs, merge, routed int
 	err := row.Scan(&p.ID, &p.Prompt, &p.Mode, &p.TargetBranch, &p.Status, &p.Profile, &p.BaseCommit,
-		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt)
+		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt, &routed)
 	p.NeedsInput = needs != 0
 	p.MergeRequested = merge != 0
+	p.Routed = routed != 0
 	return p, err
 }
 
@@ -722,7 +840,7 @@ func scanInput(row scanner) (InputRequest, error) {
 
 func scanMerge(row scanner) (MergeAttempt, error) {
 	var a MergeAttempt
-	err := row.Scan(&a.ID, &a.ParentID, &a.Branch, &a.ExpectedCommit, &a.LandingCommit, &a.Status, &a.CreatedAt, &a.ClosedAt)
+	err := row.Scan(&a.ID, &a.ParentID, &a.SubtaskID, &a.Branch, &a.ExpectedCommit, &a.LandingCommit, &a.Status, &a.CreatedAt, &a.ClosedAt)
 	return a, err
 }
 
@@ -748,7 +866,8 @@ CREATE TABLE IF NOT EXISTS parents (
   merge_requested INTEGER NOT NULL DEFAULT 0,
   config_snapshot TEXT NOT NULL,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  routed INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS subtasks (
@@ -759,7 +878,21 @@ CREATE TABLE IF NOT EXISTS subtasks (
   status TEXT NOT NULL,
   candidate_commit TEXT,
   created_at TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  key TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL DEFAULT '',
+  harness TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  effort TEXT NOT NULL DEFAULT '',
+  base_commit TEXT NOT NULL DEFAULT '',
+  landing_commit TEXT,
+  required INTEGER NOT NULL DEFAULT 1,
+  corrective INTEGER NOT NULL DEFAULT 0,
+  held INTEGER NOT NULL DEFAULT 0,
+  needs_input INTEGER NOT NULL DEFAULT 0,
+  merge_requested INTEGER NOT NULL DEFAULT 0,
+  check_text TEXT NOT NULL DEFAULT '',
+  corrects TEXT NOT NULL DEFAULT ''
 );
 
 CREATE TABLE IF NOT EXISTS dependencies (
@@ -823,4 +956,46 @@ CREATE TABLE IF NOT EXISTS branch_queues (
   holder_parent_id TEXT NOT NULL,
   acquired_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS schedules (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  prompt TEXT NOT NULL,
+  target_branch TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  timezone TEXT NOT NULL,
+  missed_run TEXT NOT NULL,
+  next_run TEXT NOT NULL,
+  active_parent_id TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS pull_requests (
+  id TEXT PRIMARY KEY,
+  parent_id TEXT NOT NULL REFERENCES parents(id),
+  remote TEXT NOT NULL,
+  base_branch TEXT NOT NULL,
+  head_branch TEXT NOT NULL,
+  head_commit TEXT NOT NULL,
+  commits TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 `
+
+var alters = []string{
+	`ALTER TABLE parents ADD COLUMN routed INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE subtasks ADD COLUMN key TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN prompt TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN harness TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN model TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN effort TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN base_commit TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN landing_commit TEXT`,
+	`ALTER TABLE subtasks ADD COLUMN required INTEGER NOT NULL DEFAULT 1`,
+	`ALTER TABLE subtasks ADD COLUMN corrective INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE subtasks ADD COLUMN held INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE subtasks ADD COLUMN needs_input INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE subtasks ADD COLUMN merge_requested INTEGER NOT NULL DEFAULT 0`,
+	`ALTER TABLE subtasks ADD COLUMN check_text TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE subtasks ADD COLUMN corrects TEXT NOT NULL DEFAULT ''`,
+}

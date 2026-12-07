@@ -22,9 +22,7 @@ import (
 // the other stays pending, a checked-out target (clean and dirty), and a kill
 // after the ref update but before SQLite records delivery.
 func TestLocalLifecycle(t *testing.T) {
-	if os.Getenv("VIBEQ_CHILD") != "" {
-		os.Exit(cli.Run([]string{"--repo", os.Getenv("VIBEQ_REPO"), "worker", "--once"}))
-	}
+	exitIfChild()
 	repo := initRepo(t)
 	t.Cleanup(func() {
 		if t.Failed() {
@@ -114,6 +112,7 @@ func TestLocalLifecycle(t *testing.T) {
 	if still.Status != "merge_pending" || git(t, repo, "rev-parse", "refs/heads/main") != tip {
 		t.Fatal("dirty checkout did not stay pending")
 	}
+	prove(t, "checkout left untouched")
 
 	git(t, repo, "switch", "--detach")
 	if git(t, repo, "branch", "--show-current") != "" {
@@ -176,6 +175,7 @@ func TestLocalLifecycle(t *testing.T) {
 	if countStatus(snap(t, repo), beta.ID, "delivered") != 1 {
 		t.Fatal("delivery was recorded twice")
 	}
+	prove(t, "delivery recorded once")
 	tree := git(t, repo, "ls-tree", "-r", "--name-only", "refs/heads/main")
 	if tree != "README.md\nalpha.txt\nbeta.txt" {
 		t.Fatalf("tree = %q", tree)
@@ -183,6 +183,12 @@ func TestLocalLifecycle(t *testing.T) {
 	body, err = os.ReadFile(dirtyPath)
 	if err != nil || string(body) != "keep me\n" {
 		t.Fatalf("local edit did not survive: %v %q", err, body)
+	}
+}
+
+func exitIfChild() {
+	if os.Getenv("VIBEQ_CHILD") != "" {
+		os.Exit(cli.Run([]string{"--repo", os.Getenv("VIBEQ_REPO"), "worker", "--once"}))
 	}
 }
 
@@ -230,7 +236,7 @@ func runWorker(t *testing.T, repo string, fault bool) {
 	if fault {
 		kind = "fault"
 	}
-	cmd := exec.Command(os.Args[0], "-test.run=^TestLocalLifecycle$", "-test.timeout=90s")
+	cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=90s")
 	cmd.Dir = repo
 	cmd.Env = append(os.Environ(), "VIBEQ_CHILD="+kind, "VIBEQ_REPO="+repo)
 	out, err := cmd.CombinedOutput()

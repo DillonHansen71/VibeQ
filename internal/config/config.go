@@ -15,19 +15,31 @@ import (
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
 	Profile        Profile          `json:"profile"`
+	Profiles       []Profile        `json:"profiles,omitempty"`
 	Phases         map[string]Phase `json:"phases"`
 	Commands       Commands         `json:"commands"`
 	Discovered     []string         `json:"discovered_harnesses,omitempty"`
 	RetryLimit     int              `json:"retry_limit"`
 	ConflictPolicy string           `json:"conflict_policy"`
+	Remote         Remote           `json:"remote,omitempty"`
+}
+
+// Remote is opt-in delivery. An empty URL leaves every remote action off.
+type Remote struct {
+	URL      string `json:"url,omitempty"`
+	Base     string `json:"base,omitempty"`
+	Push     bool   `json:"push,omitempty"`
+	PR       bool   `json:"pr,omitempty"`
+	Upstream bool   `json:"upstream,omitempty"`
 }
 
 type Profile struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	Harness     string `json:"harness"`
-	Model       string `json:"model"`
-	Effort      string `json:"effort"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Harness     string   `json:"harness"`
+	Model       string   `json:"model"`
+	Effort      string   `json:"effort"`
+	Work        []string `json:"work,omitempty"`
 }
 
 type Phase struct {
@@ -38,6 +50,8 @@ type Commands struct {
 	Work       []string `json:"work"`
 	Review     []string `json:"review"`
 	Acceptance []string `json:"acceptance"`
+	Route      []string `json:"route,omitempty"`
+	Rework     []string `json:"rework,omitempty"`
 }
 
 func Default() Config {

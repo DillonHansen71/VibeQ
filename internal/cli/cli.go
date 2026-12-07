@@ -86,6 +86,12 @@ func Run(args []string) int {
 			return 1
 		}
 		return status(repo, rest[1:])
+	case "schedule":
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
+			return 1
+		}
+		return schedule(repo, rest[1:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command %q\n%s", rest[0], usage)
 		return 1
@@ -141,7 +147,7 @@ func worker(repo string, args []string) int {
 		runErr = engine.Run(ctx, repo)
 	}
 	if errors.Is(runErr, engine.ErrFaultInjected) {
-		fmt.Fprintln(os.Stderr, "fault: after_ref_update")
+		fmt.Fprintf(os.Stderr, "fault: %s\n", engine.FaultToken(repo))
 		os.Exit(75)
 	}
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
@@ -194,6 +200,66 @@ func retry(repo string, args []string) int {
 		return 1
 	}
 	fmt.Printf("retrying %s\n", args[0])
+	return 0
+}
+
+func schedule(repo string, args []string) int {
+	if len(args) == 0 || args[0] != "add" {
+		fmt.Fprintln(os.Stderr, "usage: vibeq schedule add [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>")
+		return 1
+	}
+	fs := flag.NewFlagSet("schedule add", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	branch := fs.String("branch", "", "target branch")
+	tz := fs.String("timezone", "UTC", "timezone")
+	missed := fs.String("missed", "skip", "missed-run policy")
+	name := fs.String("name", "schedule", "schedule name")
+	if err := fs.Parse(args[1:]); err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+		return 1
+	}
+	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
+	if prompt == "" {
+		fmt.Fprintln(os.Stderr, "vibeq schedule: prompt is empty")
+		return 1
+	}
+	if err := config.Ensure(repo); err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+		return 1
+	}
+	if *branch == "" {
+		var err error
+		*branch, err = gitx.CurrentBranch(repo)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+			return 1
+		}
+	}
+	if err := gitx.BranchExists(repo, *branch); err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+		return 1
+	}
+	st, err := store.Open(repo)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+		return 1
+	}
+	defer st.Close()
+	id := store.NewID()
+	if err := st.InsertSchedule(store.Schedule{
+		ID:           id,
+		Name:         *name,
+		Prompt:       prompt,
+		TargetBranch: *branch,
+		Mode:         "vibing",
+		Timezone:     *tz,
+		MissedRun:    *missed,
+		NextRun:      store.Now(),
+	}); err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq schedule: %v\n", err)
+		return 1
+	}
+	fmt.Printf("schedule %s on %s\n", id, *branch)
 	return 0
 }
 
@@ -350,10 +416,10 @@ const usage = `vibeq manages agent changes on a local git branch.
   vibeq worker [--once]              run phases and merges outside the TUI
   vibeq merge <task>                 ask the worker to land a verified task
   vibeq retry <task>                 resume a task that needs input
+  vibeq schedule add [--branch name] [--timezone name] [--missed skip] <prompt>
   vibeq status [--json]
 
 The TUI starts a worker in its own session. Closing the TUI leaves that worker running.
-This iteration runs Vibing mode with one command harness and childless parents.
 Edit commands.work in .vibeq/config.json to call your harness.
 Acceptance checks are deterministic commands. Set one with --check or /check.
 `

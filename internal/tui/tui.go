@@ -485,6 +485,25 @@ func (m Model) detailView(width int) string {
 		}
 		lines = append(lines, "")
 	}
+	if len(full.Subtasks) > 0 {
+		lines = append(lines, mutedStyle.Render("subtasks"))
+		done := 0
+		for _, sub := range full.Subtasks {
+			if sub.Status == "complete" {
+				done++
+			}
+			mark := sub.Status
+			if sub.Held {
+				mark = "held"
+			}
+			if sub.NeedsInput {
+				mark = "needs input"
+			}
+			lines = append(lines, fmt.Sprintf("  %s  %s  %s  %s", sub.Key, mark, sub.Profile, sub.Harness))
+		}
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  %d of %d landed", done, len(full.Subtasks))))
+		lines = append(lines, "")
+	}
 	lines = append(lines, mutedStyle.Render("phases"))
 	for _, p := range full.Phases {
 		line := fmt.Sprintf("  %-16s %-11s %s", p.Phase, p.Status, phaseDur(p))

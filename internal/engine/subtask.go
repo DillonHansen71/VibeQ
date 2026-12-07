@@ -1,0 +1,552 @@
+package engine
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+
+	"vibeq/internal/config"
+	"vibeq/internal/gitx"
+	"vibeq/internal/paths"
+	"vibeq/internal/store"
+)
+
+func advanceSubtasks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
+	if err := st.ReleaseHeldSubtasks(task.ID); err != nil {
+		return err
+	}
+	sub, ok, err := st.NextRunnableSubtask(task.ID)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return errIdle
+	}
+	return advanceOneSubtask(ctx, st, repo, task, cfg, sub)
+}
+
+func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	if sub.Status == "queued" {
+		if err := st.SetSubtaskStatus(sub.ID, "running"); err != nil {
+			return err
+		}
+		sub.Status = "running"
+	}
+	if sub.BaseCommit == "" {
+		tip, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+		if err != nil {
+			return err
+		}
+		if err := st.SetSubtaskBase(sub.ID, tip); err != nil {
+			return err
+		}
+		sub.BaseCommit = tip
+	}
+	workCfg := cfg
+	prof := findProfile(cfg, sub.Profile)
+	if len(prof.Work) > 0 {
+		workCfg.Commands.Work = prof.Work
+	}
+	if strings.TrimSpace(sub.CheckText) != "" {
+		workCfg.Commands.Acceptance = []string{"sh", "-c", sub.CheckText}
+	}
+	if len(workCfg.Commands.Rework) == 0 {
+		workCfg.Commands.Rework = workCfg.Commands.Work
+	}
+	if sub.Status == "rework" {
+		if err := runUntil(ctx, func() error { return runSubtaskRework(ctx, st, repo, task, workCfg, sub) }); err != nil {
+			return err
+		}
+		var err error
+		sub, err = st.GetSubtask(sub.ID)
+		if err != nil {
+			return err
+		}
+	}
+	if sub.CandidateCommit == "" {
+		if err := runUntil(ctx, func() error { return runSubtaskWork(ctx, st, repo, task, workCfg, sub) }); err != nil {
+			return err
+		}
+		var err error
+		sub, err = st.GetSubtask(sub.ID)
+		if err != nil {
+			return err
+		}
+	}
+	reviewed, ok, err := st.PassedCommitSub(sub.ID, "model_review")
+	if err != nil {
+		return err
+	}
+	if !ok || reviewed != sub.CandidateCommit {
+		if err := runUntil(ctx, func() error { return runSubtaskReview(ctx, st, repo, task, workCfg, sub) }); err != nil {
+			return err
+		}
+	}
+	accepted, ok, err := st.PassedCommitSub(sub.ID, "acceptance")
+	if err != nil {
+		return err
+	}
+	if !ok || accepted != sub.CandidateCommit {
+		if err := runUntil(ctx, func() error {
+			return runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, paths.Worktree(repo, "work-"+sub.ID), sub.CandidateCommit, "acceptance")
+		}); err != nil {
+			return err
+		}
+	}
+	return st.SetSubtaskStatus(sub.ID, "merge_pending")
+}
+
+func advanceSubtaskMerge(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask) error {
+	if err := st.AcquireQueue(task.TargetBranch, task.ID); err != nil {
+		if errors.Is(err, store.ErrQueueBusy) {
+			return errQueueBusy
+		}
+		return err
+	}
+	release := true
+	defer func() {
+		if release {
+			_ = st.ReleaseQueue(task.TargetBranch, task.ID)
+		}
+	}()
+	cfg, err := config.Parse(task.ConfigSnapshot)
+	if err != nil {
+		return err
+	}
+	for n := 0; n < 6; n++ {
+		err := mergeSubtaskOnce(ctx, st, repo, task, cfg, sub)
+		if errors.Is(err, errRebuild) {
+			if err := st.AcquireQueue(task.TargetBranch, task.ID); err != nil {
+				return err
+			}
+			continue
+		}
+		if errors.Is(err, ErrFaultInjected) {
+			release = false
+			return err
+		}
+		return err
+	}
+	return blockSub(st, sub, "merge", "merge", "target branch kept moving", "")
+}
+
+func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	tip, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+	if err != nil {
+		return err
+	}
+	att, err := st.OpenSubtaskMerge(sub.ID)
+	if err != nil {
+		return err
+	}
+	if att != nil {
+		return mergeSubtaskOpen(ctx, st, repo, task, cfg, sub, *att, tip)
+	}
+	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+		return blockSub(st, sub, "merge", "merge", summary, evidence)
+	}
+	if sub.CandidateCommit == "" {
+		return fmt.Errorf("subtask %s has no candidate commit", sub.ID)
+	}
+	landing, err := gitx.PrepareLanding(repo, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
+	if errors.Is(err, gitx.ErrConflict) {
+		return blockSub(st, sub, "merge", "merge", "merge conflict", err.Error())
+	}
+	if err != nil {
+		return err
+	}
+	tip2, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+	if err != nil {
+		return err
+	}
+	if tip2 != tip {
+		return errRebuild
+	}
+	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+		return blockSub(st, sub, "merge", "merge", summary, evidence)
+	}
+	if err := runSubtaskMergeChecks(ctx, st, repo, task, cfg, sub, landing); err != nil {
+		return err
+	}
+	remaining, err := st.RemainingRequired(task.ID)
+	if err != nil {
+		return err
+	}
+	if remaining <= 1 {
+		if err := runParentCheck(ctx, st, repo, task, sub, landing); err != nil {
+			return err
+		}
+	}
+	tip3, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+	if err != nil {
+		return err
+	}
+	if tip3 != tip2 {
+		return errRebuild
+	}
+	id := store.NewID()
+	if err := st.CreateMergeAttempt(store.MergeAttempt{
+		ID:             id,
+		ParentID:       task.ID,
+		SubtaskID:      sub.ID,
+		Branch:         task.TargetBranch,
+		ExpectedCommit: tip3,
+		LandingCommit:  landing,
+		Status:         "open",
+	}); err != nil {
+		return err
+	}
+	return casAndFinish(st, repo, task, id, landing, tip3, sub.ID, func() error {
+		return st.FinalizeSubtask(id, sub.ID, task.ID, landing)
+	})
+}
+
+func mergeSubtaskOpen(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, att store.MergeAttempt, tip string) error {
+	anc, err := gitx.IsAncestor(repo, att.LandingCommit, tip)
+	if err != nil {
+		return err
+	}
+	if anc {
+		return st.FinalizeSubtask(att.ID, sub.ID, task.ID, att.LandingCommit)
+	}
+	if tip != att.ExpectedCommit {
+		if err := st.MarkAmbiguous(att.ID, att.Branch); err != nil {
+			return err
+		}
+		return blockSub(st, sub, "merge", "merge", "target branch moved and delivery is ambiguous",
+			fmt.Sprintf("expected %s\nlanding %s\ntip %s", att.ExpectedCommit, att.LandingCommit, tip))
+	}
+	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+		return blockSub(st, sub, "merge", "merge", summary, evidence)
+	}
+	if err := runSubtaskMergeChecks(ctx, st, repo, task, cfg, sub, att.LandingCommit); err != nil {
+		return err
+	}
+	remaining, err := st.RemainingRequired(task.ID)
+	if err != nil {
+		return err
+	}
+	if remaining <= 1 {
+		if err := runParentCheck(ctx, st, repo, task, sub, att.LandingCommit); err != nil {
+			return err
+		}
+	}
+	return casAndFinish(st, repo, task, att.ID, att.LandingCommit, att.ExpectedCommit, sub.ID, func() error {
+		return st.FinalizeSubtask(att.ID, sub.ID, task.ID, att.LandingCommit)
+	})
+}
+
+func runSubtaskWork(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	wt := paths.Worktree(repo, "work-"+sub.ID)
+	if err := gitx.EnsureDetached(repo, wt, sub.BaseCommit); err != nil {
+		return err
+	}
+	head, err := gitx.Head(wt)
+	if err != nil {
+		return err
+	}
+	dirty, err := gitx.Dirty(wt)
+	if err != nil {
+		return err
+	}
+	if head != sub.BaseCommit && !dirty {
+		return passSubtaskWork(st, task.ID, sub.ID, head, "adopted existing commit "+head, nil, "")
+	}
+	phaseID, err := st.BeginPhaseSub(task.ID, sub.ID, "work", "")
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, subEnv(task, sub, head))
+	if err != nil {
+		evidence := trim(out + "\n" + err.Error())
+		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
+		return retryOrBlockSub(st, sub, "work", "work command failed", evidence)
+	}
+	dirty, err = gitx.Dirty(wt)
+	if err != nil {
+		_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+		return err
+	}
+	if dirty {
+		if err := gitx.CommitAll(wt, commitMessage(sub.Prompt)); err != nil {
+			_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+			return err
+		}
+	}
+	head, err = gitx.Head(wt)
+	if err != nil {
+		return err
+	}
+	if head == sub.BaseCommit {
+		_ = st.FinishPhase(phaseID, "failed", head, "harness made no changes", "", tokens)
+		return retryOrBlockSub(st, sub, "work", "harness made no changes", trim(out))
+	}
+	return passSubtaskWork(st, task.ID, sub.ID, head, "committed "+head+"\n"+trim(out), tokens, phaseID)
+}
+
+func passSubtaskWork(st *store.Store, parentID, subID, commit, evidence string, tokens *int, phaseID string) error {
+	if phaseID == "" {
+		id, err := st.BeginPhaseSub(parentID, subID, "work", "")
+		if err != nil {
+			return err
+		}
+		phaseID = id
+	}
+	if err := st.FinishPhase(phaseID, "passed", commit, evidence, "", tokens); err != nil {
+		return err
+	}
+	return st.SetSubtaskCandidate(subID, commit)
+}
+
+func runSubtaskReview(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	wt := paths.Worktree(repo, "work-"+sub.ID)
+	if err := gitx.EnsureDetached(repo, wt, sub.CandidateCommit); err != nil {
+		return err
+	}
+	hash := store.Hash("model-review\n" + sub.Prompt)
+	phaseID, err := st.BeginPhaseSub(task.ID, sub.ID, "model_review", hash)
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Review, subEnv(task, sub, sub.CandidateCommit))
+	if err != nil {
+		evidence := trim(out + "\n" + err.Error())
+		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, evidence, hash, tokens)
+		return retryOrBlockSub(st, sub, "model_review", "model review failed", evidence)
+	}
+	dirty, err := gitx.Dirty(wt)
+	if err != nil {
+		return err
+	}
+	if dirty {
+		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, "model review changed the worktree\n"+trim(out), hash, tokens)
+		return blockSub(st, sub, "model_review", "model_review", "model review changed the worktree", trim(out))
+	}
+	return st.FinishPhase(phaseID, "passed", sub.CandidateCommit, "reviewed "+sub.CandidateCommit+"\n"+trim(out), hash, tokens)
+}
+
+func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, worktree, commit, phase string) error {
+	if err := gitx.EnsureDetached(repo, worktree, commit); err != nil {
+		return err
+	}
+	accText := strings.Join(cfg.Commands.Acceptance, " ")
+	hash := store.Hash(accText)
+	if phase == "merge_acceptance" {
+		ok, err := st.HasPassingEvidenceSub(sub.ID, "merge_acceptance", commit, hash)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return nil
+		}
+		ok, err = st.HasPassingEvidenceSub(sub.ID, "acceptance", commit, hash)
+		if err != nil {
+			return err
+		}
+		if ok {
+			return st.RecordPhaseSub(sub.ID, store.PhaseAttempt{
+				ParentID: task.ID, Phase: "merge_acceptance", Status: "passed",
+				CriteriaHash: hash, CommitID: commit,
+				Evidence: "reused acceptance evidence for " + commit,
+			})
+		}
+	}
+	phaseID, err := st.BeginPhaseSub(task.ID, sub.ID, phase, hash)
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, subEnv(task, sub, commit))
+	if err != nil {
+		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
+		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
+		return retryOrBlockSub(st, sub, phase, "acceptance check failed", evidence)
+	}
+	return st.FinishPhase(phaseID, "passed", commit, "passed "+commit+"\n"+trim(out), hash, tokens)
+}
+
+func runSubtaskMergeChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, landing string) error {
+	workCfg := cfg
+	if strings.TrimSpace(sub.CheckText) != "" {
+		workCfg.Commands.Acceptance = []string{"sh", "-c", sub.CheckText}
+	}
+	wt := paths.Worktree(repo, "merge-"+sub.ID)
+	if landing == sub.CandidateCommit {
+		wt = paths.Worktree(repo, "work-"+sub.ID)
+	}
+	return runUntil(ctx, func() error {
+		return runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, wt, landing, "merge_acceptance")
+	})
+}
+
+func runSubtaskRework(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	wt := paths.Worktree(repo, "work-"+sub.ID)
+	base := sub.CandidateCommit
+	if base == "" {
+		base = sub.BaseCommit
+	}
+	if err := gitx.EnsureDetached(repo, wt, base); err != nil {
+		return err
+	}
+	phaseID, err := st.BeginPhaseSub(task.ID, sub.ID, "rework", "")
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Rework, subEnv(task, sub, base))
+	if err != nil {
+		evidence := trim(out + "\n" + err.Error())
+		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
+		return retryOrBlockSub(st, sub, "rework", "rework command failed", evidence)
+	}
+	dirty, err := gitx.Dirty(wt)
+	if err != nil {
+		return err
+	}
+	if dirty {
+		if err := gitx.CommitAll(wt, commitMessage("rework "+sub.Prompt)); err != nil {
+			_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+			return err
+		}
+	}
+	head, err := gitx.Head(wt)
+	if err != nil {
+		return err
+	}
+	if err := st.FinishPhase(phaseID, "passed", head, "reworked "+head+"\n"+trim(out), "", tokens); err != nil {
+		return err
+	}
+	if err := st.SetSubtaskCandidate(sub.ID, head); err != nil {
+		return err
+	}
+	return st.SetSubtaskStatus(sub.ID, "running")
+}
+
+func runParentCheck(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask, landing string) error {
+	check, ok, err := st.ParentCheck(task.ID)
+	if err != nil || !ok {
+		return err
+	}
+	hash := store.Hash(check.Text)
+	passed, err := st.HasPassingEvidence(task.ID, "parent_check", landing, hash)
+	if err != nil {
+		return err
+	}
+	if passed {
+		return nil
+	}
+	wt := paths.Worktree(repo, "merge-"+sub.ID)
+	if landing == sub.CandidateCommit {
+		wt = paths.Worktree(repo, "work-"+sub.ID)
+	}
+	if err := gitx.EnsureDetached(repo, wt, landing); err != nil {
+		return err
+	}
+	phaseID, err := st.BeginPhase(task.ID, "parent_check", hash)
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, wt, []string{"sh", "-c", check.Text}, subEnv(task, sub, landing))
+	if err == nil {
+		return st.FinishPhase(phaseID, "passed", landing, "passed "+landing+"\n"+trim(out), hash, tokens)
+	}
+	evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", landing, out, err.Error()))
+	_ = st.FinishPhase(phaseID, "failed", landing, evidence, hash, tokens)
+	key := fixKeyFrom(out)
+	if key == "" {
+		return blockSub(st, sub, "parent_check", "parent_check", "parent check failed", evidence)
+	}
+	n, err := st.CountCorrective(task.ID)
+	if err != nil {
+		return err
+	}
+	if n > retryLimit(st, task.ID) {
+		return blockSub(st, sub, "parent_check", "parent_check", "corrective retry limit exhausted", evidence)
+	}
+	if key == sub.Key {
+		log.Printf("parent check sends %s through rework", sub.ID)
+		if err := st.SetSubtaskStatus(sub.ID, "rework"); err != nil {
+			return err
+		}
+		return errBlocked
+	}
+	origin, err := st.SubtaskByKey(task.ID, key)
+	if err != nil {
+		return blockSub(st, sub, "parent_check", "parent_check", "parent check named an unknown subtask", evidence+"\n"+key)
+	}
+	if origin.Status != "complete" {
+		return blockSub(st, sub, "parent_check", "parent_check", "parent check named a subtask that has not landed", evidence)
+	}
+	if _, exists, err := st.OpenCorrective(task.ID, key); err != nil {
+		return err
+	} else if !exists {
+		fix := store.Subtask{
+			ParentID:    task.ID,
+			Key:         key + "-fix",
+			Deliverable: "corrective for " + key,
+			Prompt:      "corrective for " + key + "\n" + evidence,
+			Profile:     origin.Profile,
+			Harness:     origin.Harness,
+			Model:       origin.Model,
+			Effort:      origin.Effort,
+			Status:      "queued",
+			CheckText:   origin.CheckText,
+			Corrects:    key,
+			Required:    true,
+			Corrective:  true,
+		}
+		if taken, err := st.SubtaskByKey(task.ID, fix.Key); err == nil && taken.ID != "" {
+			fix.Key = key + "-fix-" + store.NewID()
+		}
+		if err := st.InsertSubtask(fix); err != nil {
+			return err
+		}
+		log.Printf("corrective subtask %s for %s", fix.Key, key)
+	}
+	if err := st.HoldSubtask(sub.ID); err != nil {
+		return err
+	}
+	return errBlocked
+}
+
+func retryOrBlockSub(st *store.Store, sub store.Subtask, phase, summary, evidence string) error {
+	n, err := st.FailedCountSub(sub.ID, phase)
+	if err != nil {
+		return err
+	}
+	if n > retryLimit(st, sub.ParentID) {
+		return blockSub(st, sub, phase, phase, summary, evidence)
+	}
+	log.Printf("subtask %s phase %s failed (%d), retrying", sub.ID, phase, n)
+	return errRetry
+}
+
+func blockSub(st *store.Store, sub store.Subtask, phase, transition, summary, evidence string) error {
+	if err := st.OpenSubtaskInput(sub.ID, sub.ParentID, phase, transition, summary, evidence); err != nil {
+		return err
+	}
+	log.Printf("needs input %s %s: %s", sub.ID, phase, summary)
+	return errBlocked
+}
+
+func subEnv(task store.Parent, sub store.Subtask, commit string) []string {
+	return []string{
+		"VIBEQ_PROMPT=" + sub.Prompt,
+		"VIBEQ_TASK_ID=" + sub.ID,
+		"VIBEQ_PARENT_ID=" + task.ID,
+		"VIBEQ_BRANCH=" + task.TargetBranch,
+		"VIBEQ_BASE=" + sub.BaseCommit,
+		"VIBEQ_COMMIT=" + commit,
+		"VIBEQ_PROFILE=" + sub.Profile,
+	}
+}
+
+func fixKeyFrom(out string) string {
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "VIBEQ_FIX=") {
+			return strings.TrimSpace(strings.TrimPrefix(line, "VIBEQ_FIX="))
+		}
+	}
+	return ""
+}

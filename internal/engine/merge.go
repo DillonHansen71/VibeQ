@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"strings"
 
 	"vibeq/internal/config"
@@ -53,6 +54,10 @@ func advanceMerge(ctx context.Context, st *store.Store, repo string, task store.
 }
 
 func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
+	moved, err := integrateUpstream(repo, task, cfg)
+	if err != nil {
+		return err
+	}
 	tip, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
 	if err != nil {
 		return err
@@ -62,6 +67,12 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 		return err
 	}
 	if att != nil {
+		if moved && tip != att.ExpectedCommit {
+			if err := st.MarkRebuild(att.ID, task.TargetBranch); err != nil {
+				return err
+			}
+			return errRebuild
+		}
 		return mergeOpen(ctx, st, repo, task, cfg, *att, tip)
 	}
 	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
@@ -72,13 +83,15 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	}
 	landing, err := gitx.PrepareLanding(repo, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		summary := "merge conflict"
-		if cfg.ConflictPolicy != "" && cfg.ConflictPolicy != "needs_input" {
-			summary = fmt.Sprintf("merge conflict; %s is not available in this iteration", cfg.ConflictPolicy)
+		if cfg.ConflictPolicy == "rework" {
+			landing, err = reworkConflict(ctx, st, repo, task, cfg, task.CandidateCommit, tip)
+			if err != nil {
+				return err
+			}
+		} else {
+			return block(st, task.ID, "merge", "merge", "merge conflict", err.Error())
 		}
-		return block(st, task.ID, "merge", "merge", summary, err.Error())
-	}
-	if err != nil {
+	} else if err != nil {
 		return err
 	}
 	tip2, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
@@ -112,7 +125,9 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	}); err != nil {
 		return err
 	}
-	return casAndFinish(st, repo, task, id, landing, tip3)
+	return casAndFinish(st, repo, task, id, landing, tip3, task.ID, func() error {
+		return st.FinalizeDelivery(id, task.ID, landing)
+	})
 }
 
 func mergeOpen(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, att store.MergeAttempt, tip string) error {
@@ -136,7 +151,9 @@ func mergeOpen(ctx context.Context, st *store.Store, repo string, task store.Par
 	if err := runMergeChecks(ctx, st, repo, task, cfg, att.LandingCommit); err != nil {
 		return err
 	}
-	return casAndFinish(st, repo, task, att.ID, att.LandingCommit, att.ExpectedCommit)
+	return casAndFinish(st, repo, task, att.ID, att.LandingCommit, att.ExpectedCommit, task.ID, func() error {
+		return st.FinalizeDelivery(att.ID, task.ID, att.LandingCommit)
+	})
 }
 
 func runMergeChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, landing string) error {
@@ -149,7 +166,7 @@ func runMergeChecks(ctx context.Context, st *store.Store, repo string, task stor
 	})
 }
 
-func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, landing, expected string) error {
+func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, landing, expected, workID string, finish func() error) error {
 	tip, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
 	if err != nil {
 		return err
@@ -161,7 +178,19 @@ func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, la
 		return errRebuild
 	}
 	// The attempt row is already committed. The ref update is the next step.
-	// Fault injection exits in the window before the delivery transaction.
+	switch FaultToken(repo) {
+	case FaultBeforeRefUpdate:
+		log.Printf("fault injection before ref update for %s", task.ID)
+		return ErrFaultInjected
+	case FaultMoveTipBeforeCAS:
+		// One shot: a second pass in this same merge must see the new tip and land on it.
+		if err := os.Remove(paths.Fault(repo)); err != nil {
+			return err
+		}
+		if err := gitx.NudgeBranch(repo, task.TargetBranch, "external tip move"); err != nil {
+			return err
+		}
+	}
 	if err := gitx.UpdateRefCAS(repo, task.TargetBranch, landing, expected); err != nil {
 		if errors.Is(err, gitx.ErrTipMoved) {
 			if err := st.MarkRebuild(attemptID, task.TargetBranch); err != nil {
@@ -175,13 +204,74 @@ func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, la
 		log.Printf("fault injection after ref update for %s", task.ID)
 		return ErrFaultInjected
 	}
-	if err := st.FinalizeDelivery(attemptID, task.ID, landing); err != nil {
+	if err := finish(); err != nil {
 		return err
 	}
-	_ = gitx.RemoveWorktree(repo, paths.Worktree(repo, "work-"+task.ID))
-	_ = gitx.RemoveWorktree(repo, paths.Worktree(repo, "merge-"+task.ID))
+	publishDelivery(st, repo, task, landing)
+	_ = gitx.RemoveWorktree(repo, paths.Worktree(repo, "work-"+workID))
+	_ = gitx.RemoveWorktree(repo, paths.Worktree(repo, "merge-"+workID))
 	log.Printf("landed %s on %s at %s", task.ID, task.TargetBranch, short(landing))
 	return nil
+}
+
+// reworkConflict replays the candidate onto expected and runs the rework command
+// in the conflicted merge worktree. The returned commit's first parent is expected.
+func reworkConflict(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, candidate, expected string) (string, error) {
+	if len(cfg.Commands.Rework) == 0 {
+		return "", block(st, task.ID, "rework", "rework", "rework command is not configured", "")
+	}
+	wt := paths.Worktree(repo, "merge-"+task.ID)
+	if err := gitx.EnsureDetached(repo, wt, expected); err != nil {
+		return "", err
+	}
+	if err := gitx.CherryPick(wt, candidate); err != nil {
+		// Leave the conflict in place for the rework command.
+		err = runUntil(ctx, func() error {
+			return runParentRework(ctx, st, repo, task, cfg, wt)
+		})
+		if err != nil {
+			_ = gitx.CherryPickAbort(wt)
+			return "", err
+		}
+	}
+	return gitx.Head(wt)
+}
+
+func runParentRework(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, worktree string) error {
+	phaseID, err := st.BeginPhase(task.ID, "rework", "")
+	if err != nil {
+		return err
+	}
+	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Rework, envFor(task, task.CandidateCommit))
+	if err != nil {
+		evidence := trim(out + "\n" + err.Error())
+		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
+		n, nerr := st.FailedCount(task.ID, "rework")
+		if nerr != nil {
+			return nerr
+		}
+		if n > retryLimit(st, task.ID) {
+			return block(st, task.ID, "rework", "rework", "rework exhausted", evidence)
+		}
+		log.Printf("task %s rework failed (%d), retrying", task.ID, n)
+		return errRetry
+	}
+	dirty, err := gitx.Dirty(worktree)
+	if err != nil {
+		_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+		return err
+	}
+	if dirty {
+		if err := gitx.CommitAll(worktree, commitMessage("rework "+task.Prompt)); err != nil {
+			_ = st.FinishPhase(phaseID, "failed", "", err.Error(), "", tokens)
+			return err
+		}
+	}
+	head, err := gitx.Head(worktree)
+	if err != nil {
+		return err
+	}
+	return st.FinishPhase(phaseID, "passed", head, "reworked "+head+"\n"+trim(out), "", tokens)
 }
 
 func checkoutBlock(repo, branch string) (string, string, bool) {

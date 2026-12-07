@@ -17,13 +17,23 @@ import (
 	"vibeq/internal/store"
 )
 
-const FaultAfterRefUpdate = "after_ref_update"
+const (
+	// FaultAfterRefUpdate stops after the branch ref moves and before delivery is recorded.
+	FaultAfterRefUpdate = "after_ref_update"
+	// FaultBeforeRefUpdate stops after the merge-attempt row is committed and before the ref moves.
+	FaultBeforeRefUpdate = "before_ref_update"
+	// FaultMoveTipBeforeCAS moves the target tip once, so the compare-and-swap fails and the landing is rebuilt.
+	FaultMoveTipBeforeCAS = "move_tip_before_cas"
+	// FaultAfterRoute stops after routing is committed and before any subtask harness starts.
+	FaultAfterRoute = "after_route"
+)
 
 var (
-	ErrFaultInjected = errors.New("fault injected after ref update")
+	ErrFaultInjected = errors.New("fault injected")
 	errBlocked       = errors.New("needs input")
 	errRetry         = errors.New("retry phase")
 	errQueueBusy     = errors.New("queue busy")
+	errIdle          = errors.New("idle")
 )
 
 // Submit records a childless parent in Vibing mode. The worker performs the phases.
@@ -143,42 +153,79 @@ func loop(ctx context.Context, repo string, forever bool) error {
 }
 
 func tick(ctx context.Context, st *store.Store, repo string) (bool, error) {
+	dispatched, err := dispatchDue(st, repo)
+	if err != nil {
+		return false, err
+	}
+	if dispatched {
+		return true, nil
+	}
 	task, ok, err := st.NextActionable()
 	if err != nil {
 		return false, err
 	}
 	if ok {
 		err := advancePipeline(ctx, st, repo, task)
-		if errors.Is(err, errBlocked) {
+		if errors.Is(err, errIdle) {
+			// A parent can be running while its children wait on a merge.
+		} else if errors.Is(err, errBlocked) {
+			return true, nil
+		} else if errors.Is(err, ErrFaultInjected) {
+			return false, err
+		} else if err != nil {
+			_ = block(st, task.ID, "work", "work", err.Error(), "")
+			log.Printf("task %s: %v", task.ID, err)
+			return true, nil
+		} else {
+			return true, nil
+		}
+	}
+	task, ok, err = st.NextMerge()
+	if err != nil {
+		return false, err
+	}
+	if ok {
+		err = advanceMerge(ctx, st, repo, task)
+		if errors.Is(err, errQueueBusy) {
+			return false, nil
+		}
+		if errors.Is(err, ErrFaultInjected) || errors.Is(err, errBlocked) {
+			if errors.Is(err, ErrFaultInjected) {
+				return false, err
+			}
 			return true, nil
 		}
 		if err != nil {
-			_ = block(st, task.ID, "work", "work", err.Error(), "")
-			log.Printf("task %s: %v", task.ID, err)
+			_ = block(st, task.ID, "merge", "merge", err.Error(), "")
+			log.Printf("merge %s: %v", task.ID, err)
 			return true, nil
 		}
 		return true, nil
 	}
-	task, ok, err = st.NextMerge()
+	sub, ok, err := st.NextSubtaskMerge()
 	if err != nil {
 		return false, err
 	}
 	if !ok {
 		return false, nil
 	}
-	err = advanceMerge(ctx, st, repo, task)
+	parent, err := st.GetParent(sub.ParentID)
+	if err != nil {
+		return false, err
+	}
+	err = advanceSubtaskMerge(ctx, st, repo, parent, sub)
 	if errors.Is(err, errQueueBusy) {
 		return false, nil
 	}
-	if errors.Is(err, ErrFaultInjected) || errors.Is(err, errBlocked) {
-		if errors.Is(err, ErrFaultInjected) {
-			return false, err
-		}
+	if errors.Is(err, ErrFaultInjected) {
+		return false, err
+	}
+	if errors.Is(err, errBlocked) {
 		return true, nil
 	}
 	if err != nil {
-		_ = block(st, task.ID, "merge", "merge", err.Error(), "")
-		log.Printf("merge %s: %v", task.ID, err)
+		_ = blockSub(st, sub, "merge", "merge", err.Error(), "")
+		log.Printf("merge %s: %v", sub.ID, err)
 		return true, nil
 	}
 	return true, nil
@@ -199,14 +246,22 @@ func reconcile(st *store.Store, repo string) error {
 			return err
 		}
 		if anc {
-			if err := st.FinalizeDelivery(att.ID, att.ParentID, att.LandingCommit); err != nil {
+			if att.SubtaskID != "" {
+				if err := st.FinalizeSubtask(att.ID, att.SubtaskID, att.ParentID, att.LandingCommit); err != nil {
+					return err
+				}
+			} else if err := st.FinalizeDelivery(att.ID, att.ParentID, att.LandingCommit); err != nil {
 				return err
 			}
 			log.Printf("finalized delivery %s at %s", att.ParentID, short(att.LandingCommit))
 			continue
 		}
 		if tip == att.ExpectedCommit {
-			if err := st.RearmMerge(att.ParentID); err != nil {
+			if att.SubtaskID != "" {
+				if err := st.RearmSubtaskMerge(att.SubtaskID); err != nil {
+					return err
+				}
+			} else if err := st.RearmMerge(att.ParentID); err != nil {
 				return err
 			}
 			continue
@@ -214,9 +269,20 @@ func reconcile(st *store.Store, repo string) error {
 		if err := st.MarkAmbiguous(att.ID, att.Branch); err != nil {
 			return err
 		}
-		if err := block(st, att.ParentID, "merge", "merge", "target branch moved and delivery is ambiguous",
-			fmt.Sprintf("expected %s\nlanding %s\ntip %s", att.ExpectedCommit, att.LandingCommit, tip)); err != nil {
-			return err
+		summary := "target branch moved and delivery is ambiguous"
+		evidence := fmt.Sprintf("expected %s\nlanding %s\ntip %s", att.ExpectedCommit, att.LandingCommit, tip)
+		var berr error
+		if att.SubtaskID != "" {
+			sub, err := st.GetSubtask(att.SubtaskID)
+			if err != nil {
+				return err
+			}
+			berr = blockSub(st, sub, "merge", "merge", summary, evidence)
+		} else {
+			berr = block(st, att.ParentID, "merge", "merge", summary, evidence)
+		}
+		if berr != nil && !errors.Is(berr, errBlocked) {
+			return berr
 		}
 	}
 	if err := st.InterruptRunningPhases(); err != nil {
@@ -235,6 +301,26 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 			return err
 		}
 		task.Status = "running"
+	}
+	if !task.Routed {
+		if err := routeTask(ctx, st, repo, task, cfg); err != nil {
+			return err
+		}
+		if FaultToken(repo) == FaultAfterRoute {
+			log.Printf("fault injection after route for %s", task.ID)
+			return ErrFaultInjected
+		}
+		task, err = st.GetParent(task.ID)
+		if err != nil {
+			return err
+		}
+	}
+	subs, err := st.ListSubtasks(task.ID)
+	if err != nil {
+		return err
+	}
+	if len(subs) > 0 {
+		return advanceSubtasks(ctx, st, repo, task, cfg)
 	}
 	if err := saveChecklist(st, task, cfg); err != nil {
 		return err
@@ -445,7 +531,7 @@ func runAcceptance(ctx context.Context, st *store.Store, repo string, task store
 	}
 	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, envFor(task, commit))
 	if err != nil {
-		evidence := trim(out + "\n" + err.Error())
+		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
 		return retryOrBlock(st, task.ID, phase, phase, "acceptance check failed", evidence)
 	}
@@ -571,7 +657,15 @@ func short(commit string) string {
 	return commit
 }
 
-func faultArmed(repo string) bool {
+// FaultToken is the trimmed contents of the repo fault file, or empty when it is absent.
+func FaultToken(repo string) string {
 	b, err := os.ReadFile(paths.Fault(repo))
-	return err == nil && strings.TrimSpace(string(b)) == FaultAfterRefUpdate
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func faultArmed(repo string) bool {
+	return FaultToken(repo) == FaultAfterRefUpdate
 }
