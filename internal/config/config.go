@@ -1,0 +1,189 @@
+package config
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"vibeq/internal/paths"
+)
+
+// Config is the project configuration snapshotted onto each task at submit time.
+type Config struct {
+	Profile        Profile          `json:"profile"`
+	Phases         map[string]Phase `json:"phases"`
+	Commands       Commands         `json:"commands"`
+	Discovered     []string         `json:"discovered_harnesses,omitempty"`
+	RetryLimit     int              `json:"retry_limit"`
+	ConflictPolicy string           `json:"conflict_policy"`
+}
+
+type Profile struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
+	Harness     string `json:"harness"`
+	Model       string `json:"model"`
+	Effort      string `json:"effort"`
+}
+
+type Phase struct {
+	Harness string `json:"harness"`
+}
+
+type Commands struct {
+	Work       []string `json:"work"`
+	Review     []string `json:"review"`
+	Acceptance []string `json:"acceptance"`
+}
+
+func Default() Config {
+	return Config{
+		Profile: Profile{
+			Name:        "default",
+			Description: "General changes",
+			Harness:     "command",
+			Model:       "",
+			Effort:      "",
+		},
+		Phases: map[string]Phase{
+			"planning":     {Harness: "command"},
+			"work":         {Harness: "command"},
+			"verification": {Harness: "command"},
+			"rework":       {Harness: "command"},
+		},
+		Commands: Commands{
+			Work:       []string{"sh", "-c", "printf '%s\\n' \"$VIBEQ_PROMPT\" > .vibeq-change.md"},
+			Review:     []string{"true"},
+			Acceptance: []string{"true"},
+		},
+		RetryLimit:     1,
+		ConflictPolicy: "needs_input",
+	}
+}
+
+// Load reads .vibeq/config.json, creating the default file on first use.
+// Discovered harnesses are refreshed in memory and are not written back over
+// a config the user already edited.
+func Load(repo string) (Config, error) {
+	if err := os.MkdirAll(paths.Dir(repo), 0o755); err != nil {
+		return Config{}, err
+	}
+	cfg := Default()
+	b, err := os.ReadFile(paths.Config(repo))
+	if errors.Is(err, os.ErrNotExist) {
+		cfg.Discovered = Discover()
+		if err := Save(repo, cfg); err != nil {
+			return Config{}, err
+		}
+		return cfg, nil
+	}
+	if err != nil {
+		return Config{}, err
+	}
+	if err := json.Unmarshal(b, &cfg); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if cfg.RetryLimit < 0 {
+		cfg.RetryLimit = 0
+	}
+	if cfg.ConflictPolicy == "" {
+		cfg.ConflictPolicy = "needs_input"
+	}
+	cfg.Discovered = Discover()
+	return cfg, nil
+}
+
+func Save(repo string, cfg Config) error {
+	if err := os.MkdirAll(paths.Dir(repo), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(cfg, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	return os.WriteFile(paths.Config(repo), b, 0o644)
+}
+
+func Parse(raw string) (Config, error) {
+	cfg := Default()
+	if strings.TrimSpace(raw) == "" {
+		return cfg, nil
+	}
+	if err := json.Unmarshal([]byte(raw), &cfg); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+// Ensure prepares .vibeq directories, config, an empty hooks dir, and a
+// git exclude entry so worktrees do not show up as untracked files.
+func Ensure(repo string) error {
+	top, err := gitTop(repo)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(paths.Worktrees(top), 0o755); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(paths.Hooks(top), 0o755); err != nil {
+		return err
+	}
+	if _, err := Load(top); err != nil {
+		return err
+	}
+	return exclude(top)
+}
+
+func Discover() []string {
+	names := []string{"claude", "codex", "aider", "agent", "cursor-agent"}
+	var found []string
+	for _, name := range names {
+		if _, err := exec.LookPath(name); err == nil {
+			found = append(found, name)
+		}
+	}
+	return found
+}
+
+func gitTop(repo string) (string, error) {
+	cmd := exec.Command("git", "-C", repo, "rev-parse", "--show-toplevel")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("not a git repository: %s", strings.TrimSpace(string(out)))
+	}
+	return strings.TrimSpace(string(out)), nil
+}
+
+func exclude(repo string) error {
+	cmd := exec.Command("git", "-C", repo, "rev-parse", "--absolute-git-dir")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("git dir: %s", strings.TrimSpace(string(out)))
+	}
+	gitDir := strings.TrimSpace(string(out))
+	path := filepath.Join(gitDir, "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	existing, _ := os.ReadFile(path)
+	if strings.Contains(string(existing), ".vibeq/") {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
+		if _, err := f.WriteString("\n"); err != nil {
+			return err
+		}
+	}
+	_, err = f.WriteString(".vibeq/\n")
+	return err
+}
