@@ -98,35 +98,38 @@ func Dirty(worktree string) (bool, error) {
 // BranchCheckouts returns every worktree that has branch checked out.
 // Detached vibeQ worktrees are not included.
 func BranchCheckouts(repo, branch string) ([]Checkout, error) {
-	out, err := run(git(repo, "worktree", "list", "--porcelain"))
+	paths, err := BranchCheckoutPaths(repo, branch)
 	if err != nil {
 		return nil, err
 	}
-	want := "refs/heads/" + branch
 	var result []Checkout
-	var path, ref string
-	flush := func() {
-		if path != "" && ref == want {
-			porcelain, dirty, perr := statusPorcelain(path)
-			if perr != nil {
-				porcelain = perr.Error()
-			}
-			result = append(result, Checkout{Path: path, Dirty: dirty, Porcelain: porcelain})
+	for _, path := range paths {
+		porcelain, dirty, err := statusPorcelain(path)
+		if err != nil {
+			porcelain = err.Error()
 		}
-		path, ref = "", ""
+		result = append(result, Checkout{Path: path, Dirty: dirty, Porcelain: porcelain})
 	}
-	for _, line := range strings.Split(out, "\n") {
-		switch {
-		case line == "":
-			flush()
-		case strings.HasPrefix(line, "worktree "):
-			path = strings.TrimPrefix(line, "worktree ")
-		case strings.HasPrefix(line, "branch "):
-			ref = strings.TrimPrefix(line, "branch ")
-		}
-	}
-	flush()
 	return result, nil
+}
+
+// BranchCheckoutPaths lists the worktrees holding a branch without scanning their files.
+func BranchCheckoutPaths(repo, branch string) ([]string, error) {
+	out, err := run(git(repo, "worktree", "list", "--porcelain", "-z"))
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	var path string
+	for field := range strings.SplitSeq(out, "\x00") {
+		if strings.HasPrefix(field, "worktree ") {
+			path = strings.TrimPrefix(field, "worktree ")
+		}
+		if field == "branch refs/heads/"+branch {
+			paths = append(paths, path)
+		}
+	}
+	return paths, nil
 }
 
 func statusPorcelain(worktree string) (string, bool, error) {
@@ -171,12 +174,21 @@ func CommitAll(worktree, message string) error {
 	return err
 }
 
-func CherryPick(worktree, commit string) error {
+func cherryPick(worktree, commit string) error {
 	if !underWorktrees(worktree) {
 		return fmt.Errorf("refusing to cherry-pick in %s", worktree)
 	}
 	_, err := run(git(worktree, "cherry-pick", "--no-edit", commit))
 	return err
+}
+
+// CherryPickCandidate replays the full reviewed change when recreating a conflict for rework.
+func CherryPickCandidate(worktree, base, candidate string) error {
+	patch, err := landingPatch(worktree, base, candidate)
+	if err != nil {
+		return err
+	}
+	return cherryPick(worktree, patch)
 }
 
 func CherryPickAbort(worktree string) error {
@@ -187,21 +199,39 @@ func CherryPickAbort(worktree string) error {
 	return err
 }
 
-// PrepareLanding returns a commit whose first parent is expected and whose
-// tree contains the candidate's changes. When the candidate already has that
-// parent, the candidate itself is the landing commit.
-func PrepareLanding(repo, candidate, expected, mergeWorktree string) (string, error) {
-	parent, err := FirstParent(repo, candidate)
+// landingPatch represents the entire reviewed tree as one change from its recorded base.
+// A harness may have made several commits, including commits produced during rework.
+func landingPatch(repo, base, candidate string) (string, error) {
+	parents, err := run(git(repo, "show", "-s", "--format=%P", candidate))
 	if err != nil {
 		return "", err
 	}
-	if parent == expected {
+	if parents == base {
 		return candidate, nil
+	}
+	message, err := run(git(repo, "show", "-s", "--format=%B", candidate))
+	if err != nil {
+		return "", err
+	}
+	cmd := git(repo, "commit-tree", candidate+"^{tree}", "-p", base, "-F", "-")
+	cmd.Stdin = strings.NewReader(message + "\n")
+	return run(cmd)
+}
+
+// PrepareLanding applies the entire base-to-candidate change to expected.
+// The landing has one parent, even when the harness created several commits.
+func PrepareLanding(repo, base, candidate, expected, mergeWorktree string) (string, error) {
+	patch, err := landingPatch(repo, base, candidate)
+	if err != nil {
+		return "", err
+	}
+	if base == expected {
+		return patch, nil
 	}
 	if err := EnsureDetached(repo, mergeWorktree, expected); err != nil {
 		return "", err
 	}
-	if err := CherryPick(mergeWorktree, candidate); err != nil {
+	if err := cherryPick(mergeWorktree, patch); err != nil {
 		_ = CherryPickAbort(mergeWorktree)
 		return "", fmt.Errorf("%w: %v", ErrConflict, err)
 	}

@@ -26,21 +26,22 @@ type Store struct {
 }
 
 type Parent struct {
-	ID              string `json:"id"`
-	Prompt          string `json:"prompt"`
-	Mode            string `json:"mode"`
-	TargetBranch    string `json:"target_branch"`
-	Status          string `json:"status"`
-	Profile         string `json:"profile"`
-	BaseCommit      string `json:"base_commit"`
-	CandidateCommit string `json:"candidate_commit,omitempty"`
-	LandingCommit   string `json:"landing_commit,omitempty"`
-	NeedsInput      bool   `json:"needs_input"`
-	MergeRequested  bool   `json:"merge_requested"`
-	Routed          bool   `json:"routed"`
-	ConfigSnapshot  string `json:"-"`
-	CreatedAt       string `json:"created_at"`
-	UpdatedAt       string `json:"updated_at"`
+	ID              string  `json:"id"`
+	Prompt          string  `json:"prompt"`
+	Mode            string  `json:"mode"`
+	TargetBranch    string  `json:"target_branch"`
+	Status          string  `json:"status"`
+	Profile         string  `json:"profile"`
+	BaseCommit      string  `json:"base_commit"`
+	CandidateCommit string  `json:"candidate_commit,omitempty"`
+	LandingCommit   string  `json:"landing_commit,omitempty"`
+	NeedsInput      bool    `json:"needs_input"`
+	MergeRequested  bool    `json:"merge_requested"`
+	Routed          bool    `json:"routed"`
+	ConfigSnapshot  string  `json:"-"`
+	SubmittedCheck  *string `json:"submitted_check,omitempty"`
+	CreatedAt       string  `json:"created_at"`
+	UpdatedAt       string  `json:"updated_at"`
 }
 
 // Subtask is one deliverable of a parent. A childless parent has none.
@@ -227,11 +228,11 @@ func (s *Store) InsertParent(p Parent) error {
 		INSERT INTO parents (
 			id, prompt, mode, target_branch, status, profile, base_commit,
 			candidate_commit, landing_commit, needs_input, merge_requested,
-			config_snapshot, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?)`,
+			config_snapshot, created_at, updated_at, submitted_check
+		) VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, COALESCE(?, ''))`,
 		p.ID, p.Prompt, p.Mode, p.TargetBranch, p.Status, p.Profile, p.BaseCommit,
 		p.CandidateCommit, p.LandingCommit, boolInt(p.NeedsInput), boolInt(p.MergeRequested),
-		p.ConfigSnapshot, p.CreatedAt, p.UpdatedAt,
+		p.ConfigSnapshot, p.CreatedAt, p.UpdatedAt, p.SubmittedCheck,
 	)
 	return err
 }
@@ -259,13 +260,10 @@ func (s *Store) ListParents() ([]Parent, error) {
 }
 
 func (s *Store) NextActionable() (Parent, bool, error) {
-	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents
-		WHERE status IN ('queued', 'running') AND (
-			needs_input = 0
-			OR id IN (
-				SELECT parent_id FROM subtasks
-				WHERE status IN ('queued', 'running', 'rework') AND needs_input = 0 AND held = 0
-			)
+	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents p
+		WHERE p.status IN ('queued', 'running') AND (
+			(p.needs_input = 0 AND NOT EXISTS (SELECT 1 FROM subtasks WHERE parent_id = p.id))
+			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.parent_id = p.id AND ` + runnableSubtask + `)
 		)
 		ORDER BY created_at LIMIT 1`)
 	p, err := scanParent(row)
@@ -843,7 +841,7 @@ type scanner interface {
 
 const parentCols = `id, prompt, mode, target_branch, status, profile, base_commit,
 	IFNULL(candidate_commit, ''), IFNULL(landing_commit, ''), needs_input, merge_requested,
-	config_snapshot, created_at, updated_at, routed`
+	config_snapshot, created_at, updated_at, routed, submitted_check`
 
 const mergeCols = `id, parent_id, IFNULL(subtask_id, ''), branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')`
 
@@ -851,7 +849,7 @@ func scanParent(row scanner) (Parent, error) {
 	var p Parent
 	var needs, merge, routed int
 	err := row.Scan(&p.ID, &p.Prompt, &p.Mode, &p.TargetBranch, &p.Status, &p.Profile, &p.BaseCommit,
-		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt, &routed)
+		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt, &routed, &p.SubmittedCheck)
 	p.NeedsInput = needs != 0
 	p.MergeRequested = merge != 0
 	p.Routed = routed != 0
@@ -902,6 +900,7 @@ CREATE TABLE IF NOT EXISTS parents (
   needs_input INTEGER NOT NULL DEFAULT 0,
   merge_requested INTEGER NOT NULL DEFAULT 0,
   config_snapshot TEXT NOT NULL,
+  submitted_check TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   routed INTEGER NOT NULL DEFAULT 0
@@ -1020,6 +1019,7 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 `
 
 var alters = []string{
+	`ALTER TABLE parents ADD COLUMN submitted_check TEXT`,
 	`ALTER TABLE parents ADD COLUMN routed INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE subtasks ADD COLUMN key TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE subtasks ADD COLUMN prompt TEXT NOT NULL DEFAULT ''`,

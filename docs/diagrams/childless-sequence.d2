@@ -1,0 +1,31 @@
+shape: sequence_diagram
+
+user: User
+cli: vibeq
+worker: Worker
+git: Git
+db: SQLite
+
+user -> cli: "submit prompt, branch, and acceptance command"
+cli -> git: "read the target branch tip"
+cli -> db: "insert a queued parent with the config snapshot"
+cli -> user: "print the task id"
+
+worker -> db: "claim the queued parent"
+worker -> db: "mark routed, with no subtask rows"
+worker -> db: "record the checklist and acceptance criterion"
+worker -> git: "create work-<id> at the snapshotted base"
+worker -> git: "run the work command and commit the dirty tree"
+worker -> git: "run model review on that commit"
+worker -> git: "run the acceptance command on that commit"
+worker -> db: "store the candidate and set merge pending"
+
+user -> cli: "merge the task id"
+cli -> db: "set merge requested"
+
+worker -> db: "hold the branch queue"
+worker -> git: "prepare a landing commit whose first parent is the tip"
+worker -> git: "verify landing acceptance or reuse matching evidence"
+worker -> db: "insert an open merge attempt"
+worker -> git: "check for a checkout, then update-ref at the expected tip"
+worker -> db: "record delivery and complete the parent in one transaction"

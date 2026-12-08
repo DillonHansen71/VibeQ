@@ -70,10 +70,8 @@ func Submit(repo, branch, prompt, check string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(check) != "" {
-		cfg.Commands.Acceptance = []string{"sh", "-c", check}
-	}
-	if len(cfg.Commands.Work) == 0 || len(cfg.Commands.Review) == 0 || len(cfg.Commands.Acceptance) == 0 {
+	check = strings.TrimSpace(check)
+	if len(cfg.Commands.Work) == 0 || len(cfg.Commands.Review) == 0 || (len(cfg.Commands.Acceptance) == 0 && check == "") {
 		return "", fmt.Errorf("config commands.work, commands.review, and commands.acceptance are required")
 	}
 	raw, err := json.Marshal(cfg)
@@ -95,6 +93,7 @@ func Submit(repo, branch, prompt, check string) (string, error) {
 		Profile:        cfg.Profile.Name,
 		BaseCommit:     base,
 		ConfigSnapshot: string(raw),
+		SubmittedCheck: &check,
 	})
 	if err != nil {
 		return "", err
@@ -102,17 +101,17 @@ func Submit(repo, branch, prompt, check string) (string, error) {
 	return id, nil
 }
 
-// Run executes queued work and requested merges until ctx is cancelled.
-func Run(ctx context.Context, repo string) error {
-	return loop(ctx, repo, true)
+// Run executes queued work and requested merges until ctx is cancelled or stopWhenIdle requests a handoff.
+func Run(ctx context.Context, repo string, stopWhenIdle func() bool) error {
+	return loop(ctx, repo, true, stopWhenIdle)
 }
 
 // RunOnce executes currently runnable work, then returns.
 func RunOnce(ctx context.Context, repo string) error {
-	return loop(ctx, repo, false)
+	return loop(ctx, repo, false, nil)
 }
 
-func loop(ctx context.Context, repo string, forever bool) error {
+func loop(ctx context.Context, repo string, forever bool, stopWhenIdle func() bool) error {
 	top, err := gitx.Top(repo)
 	if err != nil {
 		return err
@@ -139,7 +138,7 @@ func loop(ctx context.Context, repo string, forever bool) error {
 		if did {
 			continue
 		}
-		if !forever {
+		if !forever || (stopWhenIdle != nil && stopWhenIdle()) {
 			return nil
 		}
 		timer := time.NewTimer(300 * time.Millisecond)
@@ -257,6 +256,17 @@ func reconcile(st *store.Store, repo string) error {
 			continue
 		}
 		if tip == att.ExpectedCommit {
+			parent, err := st.GetParent(att.ParentID)
+			if err != nil {
+				return err
+			}
+			// An undelivered attempt from the previous schema may contain only
+			// the last harness commit. Rebuild it while the expected tip still holds.
+			if parent.SubmittedCheck == nil {
+				if err := st.MarkRebuild(att.ID, att.Branch); err != nil {
+					return err
+				}
+			}
 			if att.SubtaskID != "" {
 				if err := st.RearmSubtaskMerge(att.SubtaskID); err != nil {
 					return err
@@ -322,6 +332,7 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 	if len(subs) > 0 {
 		return advanceSubtasks(ctx, st, repo, task, cfg)
 	}
+	cfg = childlessConfig(task, cfg)
 	if err := saveChecklist(st, task, cfg); err != nil {
 		return err
 	}
@@ -380,6 +391,13 @@ func runUntil(ctx context.Context, fn func() error) error {
 		}
 		return err
 	}
+}
+
+func childlessConfig(task store.Parent, cfg config.Config) config.Config {
+	if task.SubmittedCheck != nil && *task.SubmittedCheck != "" {
+		cfg.Commands.Acceptance = []string{"sh", "-c", *task.SubmittedCheck}
+	}
+	return cfg
 }
 
 func saveChecklist(st *store.Store, task store.Parent, cfg config.Config) error {

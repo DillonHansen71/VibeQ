@@ -1,0 +1,68 @@
+direction: down
+
+classes: {
+  person: {
+    shape: person
+    style: {
+      fill: "#f7f3ea"
+      stroke: "#3f3426"
+    }
+  }
+  step: {
+    style: {
+      border-radius: 8
+      fill: "#f7f3ea"
+      stroke: "#3f3426"
+    }
+  }
+  decision: {
+    shape: diamond
+    style: {
+      fill: "#efe6c9"
+      stroke: "#3f3426"
+    }
+  }
+  git: {
+    shape: hexagon
+    style: {
+      fill: "#e7eef4"
+      stroke: "#243044"
+    }
+  }
+  store: {
+    shape: cylinder
+    style: {
+      fill: "#e4ece6"
+      stroke: "#243028"
+    }
+  }
+  done: {
+    style: {
+      border-radius: 8
+      fill: "#d9ead3"
+      stroke: "#1e4d2b"
+      font-color: "#1e4d2b"
+      bold: true
+    }
+  }
+}
+
+prompt: "Prompt and target branch" {class: person}
+snapshot: "Save the config, target tip, and submitted check" {class: store}
+route: "Separate deliverables?" {class: decision}
+childless: "Childless parent owns the candidate commit" {class: step}
+children: "Each subtask owns a commit. The parent owns the outcome." {class: step}
+verified: "Model review and acceptance pass" {class: step}
+pending: "merge pending" {class: step}
+merge: "Approve the parent or a ready child" {class: person}
+landing: "Prepare and check the full change on the expected tip" {class: git}
+cas: "Compare-and-swap the branch ref" {class: git}
+onbranch: "That commit is on the target branch" {class: done}
+
+prompt -> snapshot: "vibeq submit"
+snapshot -> route: worker
+route -> childless: "0 or 1"
+route -> children: "2 or more"
+childless -> verified
+children -> verified: "after dependencies have landed"
+verified -> pending -> merge -> landing -> cas -> onbranch

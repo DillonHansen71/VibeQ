@@ -447,6 +447,29 @@ func TestUpstreamInvalidation(t *testing.T) {
 	git(t, clone, "commit", "-m", "upstream")
 	git(t, clone, "push", "origin", "HEAD:main")
 
+	// The target is held by the user while the remote is ahead. Preserve both
+	// staged and unstaged edits across the blocked attempt, then resume it.
+	git(t, repo, "switch", "main")
+	local := git(t, repo, "rev-parse", "main")
+	readme := filepath.Join(repo, "README.md")
+	if err := os.WriteFile(readme, []byte("staged\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", "README.md")
+	if err := os.WriteFile(readme, []byte("unstaged\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	index := git(t, repo, "write-tree")
+	dirty := git(t, repo, "diff")
+	runWorker(t, repo, false)
+	blocked := taskNamed(t, snap(t, repo), "alpha")
+	if !blocked.NeedsInput || git(t, repo, "rev-parse", "main") != local ||
+		git(t, repo, "write-tree") != index || git(t, repo, "diff") != dirty {
+		t.Fatal("upstream integration changed the checked-out target")
+	}
+	git(t, repo, "switch", "--detach")
+	run(t, repo, "retry", task.ID)
+
 	runWorker(t, repo, false)
 	landed := git(t, repo, "rev-parse", "refs/heads/main")
 	if landed == prepared {

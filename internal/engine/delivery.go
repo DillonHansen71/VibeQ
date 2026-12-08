@@ -10,7 +10,7 @@ import (
 	"vibeq/internal/store"
 )
 
-func integrateUpstream(repo string, task store.Parent, cfg config.Config) (bool, error) {
+func integrateUpstream(st *store.Store, repo string, task store.Parent, cfg config.Config) (bool, error) {
 	if !cfg.Remote.Upstream || strings.TrimSpace(cfg.Remote.URL) == "" || cfg.Remote.Base == "" {
 		return false, nil
 	}
@@ -35,6 +35,9 @@ func integrateUpstream(repo string, task store.Parent, cfg config.Config) (bool,
 	}
 	if !canFF {
 		return false, nil
+	}
+	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+		return false, block(st, task.ID, "merge", "merge", summary, evidence)
 	}
 	if err := gitx.UpdateRefCAS(repo, task.TargetBranch, remote, local); err != nil {
 		return false, err

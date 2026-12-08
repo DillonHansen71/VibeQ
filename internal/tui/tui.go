@@ -17,6 +17,7 @@ import (
 	"vibeq/internal/engine"
 	"vibeq/internal/gitx"
 	"vibeq/internal/store"
+	"vibeq/internal/update"
 )
 
 const (
@@ -25,25 +26,29 @@ const (
 )
 
 type tickMsg struct{}
+type updateNoticeMsg string
 
 type Model struct {
-	repo       string
-	branch     string
-	branches   []string
-	check      string
-	profile    string
-	discovered []string
-	focus      int
-	prompt     textinput.Model
-	snap       store.Snapshot
-	order      []string
-	cursor     int
-	detail     bool
-	scroll     int
-	help       bool
-	flash      string
-	width      int
-	height     int
+	repo         string
+	branch       string
+	branches     []string
+	checkoutHint string
+	updateNotice string
+	childID      string
+	check        string
+	profile      string
+	discovered   []string
+	focus        int
+	prompt       textinput.Model
+	snap         store.Snapshot
+	order        []string
+	cursor       int
+	detail       bool
+	scroll       int
+	help         bool
+	flash        string
+	width        int
+	height       int
 }
 
 var (
@@ -75,7 +80,9 @@ func New(repo string) Model {
 }
 
 func (m Model) Init() tea.Cmd {
-	return tea.Batch(textinput.Blink, m.schedule())
+	return tea.Batch(textinput.Blink, m.schedule(), func() tea.Msg {
+		return updateNoticeMsg(update.StartupNotice())
+	})
 }
 
 func (m Model) schedule() tea.Cmd {
@@ -87,10 +94,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
-		if m.width < 20 {
-			m.width = 20
-		}
-		m.prompt.Width = m.width - 4
+		m.width = max(m.width, 1)
+		m.prompt.Width = max(1, m.width-4)
+		return m, nil
+	case updateNoticeMsg:
+		m.updateNotice = string(msg)
 		return m, nil
 	case tickMsg:
 		m.reload()
@@ -119,6 +127,7 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m.submit()
 		case "tab", "esc":
 			m.focus = focusList
+			m.help = false
 			m.prompt.Blur()
 			return m, nil
 		case "ctrl+b":
@@ -142,10 +151,7 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "k", "up":
 		m.move(-1)
 	case "enter":
-		if m.selected() != nil {
-			m.detail = true
-			m.scroll = 0
-		}
+		m.openDetail()
 	case "m":
 		m.requestMerge()
 	case "r":
@@ -158,11 +164,52 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+func (m *Model) openDetail() {
+	task := m.selected()
+	if task == nil {
+		return
+	}
+	m.detail = true
+	m.scroll = 0
+	m.childID = ""
+	m.cycleReadyChild(1)
+}
+
+func readyToMerge(sub store.Subtask) bool {
+	return sub.Status == "merge_pending" && !sub.NeedsInput && !sub.Held && !sub.MergeRequested
+}
+
+func (m *Model) cycleReadyChild(dir int) {
+	task := m.selected()
+	if task == nil {
+		return
+	}
+	var ready []string
+	for _, sub := range task.Subtasks {
+		if readyToMerge(sub) {
+			ready = append(ready, sub.ID)
+		}
+	}
+	if len(ready) == 0 {
+		m.childID = ""
+		return
+	}
+	index := slices.Index(ready, m.childID)
+	if index < 0 && dir < 0 {
+		index = 0
+	}
+	m.childID = ready[(index+dir+len(ready))%len(ready)]
+}
+
 func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	switch msg.String() {
 	case "esc", "q":
 		m.detail = false
 		return m, nil
+	case "tab":
+		m.cycleReadyChild(1)
+	case "shift+tab":
+		m.cycleReadyChild(-1)
 	case "j", "down":
 		m.scroll++
 	case "k", "up":
@@ -179,12 +226,12 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	text := strings.TrimSpace(m.prompt.Value())
-	m.prompt.SetValue("")
 	if text == "" {
 		return m, nil
 	}
 	if strings.HasPrefix(text, "/") {
 		m.applySlash(text)
+		m.prompt.SetValue("")
 		return m, nil
 	}
 	id, err := engine.Submit(m.repo, m.branch, text, m.check)
@@ -192,6 +239,8 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.flash = err.Error()
 		return m, nil
 	}
+	m.prompt.SetValue("")
+	m.check = ""
 	m.flash = "queued " + id
 	m.reload()
 	return m, nil
@@ -238,18 +287,40 @@ func (m *Model) requestMerge() {
 		m.flash = "no task selected"
 		return
 	}
+	id, label := task.ID, task.ID
+	if len(task.Subtasks) > 0 {
+		if !m.detail {
+			m.openDetail()
+			return
+		}
+		sub := m.selectedChild(task)
+		if sub == nil || !readyToMerge(*sub) {
+			m.flash = "Select a ready subtask with tab"
+			return
+		}
+		id, label = sub.ID, sub.Key
+	}
 	st, err := store.Open(m.repo)
 	if err != nil {
 		m.flash = err.Error()
 		return
 	}
 	defer st.Close()
-	if err := st.RequestMerge(task.ID); err != nil {
+	if err := st.RequestMerge(id); err != nil {
 		m.flash = err.Error()
 		return
 	}
-	m.flash = "merge requested for " + task.ID
+	m.flash = "merge requested for " + label
 	m.reload()
+}
+
+func (m Model) selectedChild(task *store.Task) *store.Subtask {
+	for i := range task.Subtasks {
+		if task.Subtasks[i].ID == m.childID {
+			return &task.Subtasks[i]
+		}
+	}
+	return nil
 }
 
 func (m *Model) retry() {
@@ -322,6 +393,12 @@ func (m *Model) reload() {
 	if branches, err := gitx.Branches(m.repo); err == nil {
 		m.branches = branches
 	}
+	m.checkoutHint = ""
+	if paths, err := gitx.BranchCheckoutPaths(m.repo, m.branch); err != nil {
+		m.checkoutHint = "Could not check branch availability"
+	} else if len(paths) > 0 {
+		m.checkoutHint = "Checked out: switch away before merging · " + strings.Join(paths, ", ")
+	}
 	if cfg, err := config.Load(m.repo); err == nil {
 		m.discovered = cfg.Discovered
 		if cfg.Profile.Name != "" {
@@ -338,14 +415,14 @@ func (m *Model) reload() {
 	}
 }
 
-func (m Model) selected() *store.Parent {
+func (m Model) selected() *store.Task {
 	if m.cursor < 0 || m.cursor >= len(m.order) {
 		return nil
 	}
 	id := m.order[m.cursor]
 	for i := range m.snap.Tasks {
 		if m.snap.Tasks[i].ID == id {
-			return &m.snap.Tasks[i].Parent
+			return &m.snap.Tasks[i]
 		}
 	}
 	return nil
@@ -362,30 +439,38 @@ func (m Model) taskByID(id string) (store.Task, bool) {
 
 func (m Model) View() string {
 	width := m.width
-	if width < 40 {
-		width = 40
+	header := m.header(width)
+	if m.updateNotice != "" {
+		header += "\n" + titleStyle.Render(trunc(m.updateNotice, width))
 	}
-	var b strings.Builder
-	b.WriteString(m.header(width))
-	b.WriteString("\n")
+	if m.checkoutHint != "" {
+		header += "\n" + warnStyle.Render(trunc(m.checkoutHint, width))
+	}
 	if m.flash != "" {
-		b.WriteString(warnStyle.Render(trunc(m.flash, width)))
-		b.WriteString("\n")
+		header += "\n" + warnStyle.Render(trunc(oneLine(m.flash), width))
 	}
-	if m.help {
-		b.WriteString(m.helpView(width))
-	} else if m.detail {
-		b.WriteString(m.detailView(width))
-	} else {
-		b.WriteString(m.listView(width))
+	footer := []string{
+		ruleStyle.Render(strings.Repeat("─", width)),
+		m.prompt.View(),
+		mutedStyle.Render(trunc(m.footer(), width)),
 	}
-	b.WriteString("\n")
-	b.WriteString(ruleStyle.Render(strings.Repeat("─", width)))
-	b.WriteString("\n")
-	b.WriteString(m.prompt.View())
-	b.WriteString("\n")
-	b.WriteString(mutedStyle.Render(trunc(m.footer(), width)))
-	return b.String()
+	// Reserve a visible task row even when a resize leaves little room for chrome.
+	headLines := strings.Split(header, "\n")
+	footCount := min(len(footer), max(0, m.height-2))
+	footer = footer[len(footer)-footCount:]
+	headLines = headLines[:min(len(headLines), max(0, m.height-footCount-1))]
+	limit := max(1, m.height-len(headLines)-len(footer))
+	var body string
+	switch {
+	case m.help:
+		lines := strings.Split(strings.TrimSuffix(m.helpView(width), "\n"), "\n")
+		body = strings.Join(lines[:min(limit, len(lines))], "\n")
+	case m.detail:
+		body = m.detailView(width, limit)
+	default:
+		body = m.listView(width, limit)
+	}
+	return strings.Join(append(append(headLines, body), footer...), "\n")
 }
 
 func (m Model) header(width int) string {
@@ -408,23 +493,21 @@ func (m Model) header(width int) string {
 	return line + "\n" + mutedStyle.Render(trunc(extra, width))
 }
 
-func (m Model) listView(width int) string {
+func (m Model) listView(width, limit int) string {
 	if len(m.snap.Tasks) == 0 {
-		return mutedStyle.Render("No tasks yet. Write a prompt and press enter.") + "\n"
+		return mutedStyle.Render(trunc("No tasks yet. Write a prompt and press enter.", width))
 	}
-	var b strings.Builder
+	var lines []string
+	selectedLine := 0
 	index := 0
 	for _, branch := range branchOrder(m.branch, m.snap.Tasks) {
 		groups := groupBranch(branch, m.snap.Tasks)
 		if len(groups) == 0 {
 			continue
 		}
-		b.WriteString(titleStyle.Render(branch))
-		b.WriteString("\n")
+		lines = append(lines, titleStyle.Render(trunc(branch, width)))
 		for _, g := range groups {
-			b.WriteString("  ")
-			b.WriteString(colorStatus(g.key).Render(statusLabel(g.key)))
-			b.WriteString("\n")
+			lines = append(lines, colorStatus(g.key).Render(trunc("  "+statusLabel(g.key), width)))
 			for _, task := range g.tasks {
 				line := fmt.Sprintf("    ● %s", trunc(oneLine(task.Prompt), width/2))
 				meta := statusLabel(groupKey(task))
@@ -441,32 +524,30 @@ func (m Model) listView(width int) string {
 					gap = 1
 				}
 				row := line + strings.Repeat(" ", gap) + mutedStyle.Render(meta)
-				if index == m.cursor && m.focus == focusList {
-					row = selStyle.Render(fit(line+"  "+meta, width))
+				if index == m.cursor {
+					selectedLine = len(lines)
+					if m.focus == focusList {
+						row = selStyle.Render(fit("> "+strings.TrimSpace(line)+"  "+meta, width))
+					}
 				}
-				b.WriteString(row)
-				b.WriteString("\n")
+				lines = append(lines, trunc(row, width))
 				if task.NeedsInput {
 					for _, in := range inputsFor(m.snap, task.ID) {
-						b.WriteString(badStyle.Render(trunc("      "+in.Summary, width)))
-						b.WriteString("\n")
+						lines = append(lines, badStyle.Render(trunc("      "+oneLine(in.Summary), width)))
 					}
 				}
 				index++
 			}
 		}
 	}
-	return b.String()
+	start := max(0, selectedLine-limit+1)
+	return strings.Join(lines[start:min(start+limit, len(lines))], "\n")
 }
 
-func (m Model) detailView(width int) string {
-	task := m.selected()
-	if task == nil {
-		return mutedStyle.Render("No task selected.") + "\n"
-	}
-	full, ok := m.taskByID(task.ID)
-	if !ok {
-		return mutedStyle.Render("Task disappeared.") + "\n"
+func (m Model) detailView(width, limit int) string {
+	full := m.selected()
+	if full == nil {
+		return mutedStyle.Render("No task selected.")
 	}
 	var lines []string
 	lines = append(lines, titleStyle.Render(oneLine(full.Prompt)))
@@ -486,6 +567,9 @@ func (m Model) detailView(width int) string {
 		lines = append(lines, "")
 	}
 	if len(full.Subtasks) > 0 {
+		if full.SubmittedCheck != nil && *full.SubmittedCheck != "" {
+			lines = append(lines, "final acceptance  "+oneLine(*full.SubmittedCheck))
+		}
 		lines = append(lines, mutedStyle.Render("subtasks"))
 		done := 0
 		for _, sub := range full.Subtasks {
@@ -499,7 +583,11 @@ func (m Model) detailView(width int) string {
 			if sub.NeedsInput {
 				mark = "needs input"
 			}
-			lines = append(lines, fmt.Sprintf("  %s  %s  %s  %s", sub.Key, mark, sub.Profile, sub.Harness))
+			prefix := "  "
+			if sub.ID == m.childID {
+				prefix = "> "
+			}
+			lines = append(lines, fmt.Sprintf("%s%s  %s  %s  %s", prefix, sub.Key, mark, sub.Profile, sub.Harness))
 		}
 		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  %d of %d landed", done, len(full.Subtasks))))
 		lines = append(lines, "")
@@ -535,19 +623,12 @@ func (m Model) detailView(width int) string {
 		}
 		lines = append(lines, mutedStyle.Render(fmt.Sprintf("merge %s  expected %s  landing %s", att.Status, shortHash(att.ExpectedCommit), shortHash(att.LandingCommit))))
 	}
-	start := m.scroll
-	if start < 0 || start >= len(lines) {
-		start = 0
+	start := min(m.scroll, max(0, len(lines)-limit))
+	visible := lines[start:min(len(lines), start+limit)]
+	for i := range visible {
+		visible[i] = trunc(visible[i], width)
 	}
-	end := len(lines)
-	limit := m.height - 8
-	if limit < 8 {
-		limit = 8
-	}
-	if end-start > limit {
-		end = start + limit
-	}
-	return strings.Join(lines[start:end], "\n") + "\n"
+	return strings.Join(visible, "\n")
 }
 
 func (m Model) helpView(width int) string {
@@ -555,7 +636,7 @@ func (m Model) helpView(width int) string {
 		" /branch <name>    target branch for the next prompt",
 		" /check <command>  acceptance command for the next prompt",
 		" /check            clear the acceptance override",
-		" tab               move between the prompt and the list",
+		" tab               switch focus or select the next ready subtask in detail",
 		" enter             submit a prompt, or open a task",
 		" m                 request merge",
 		" r                 retry a task that needs input",
@@ -583,6 +664,12 @@ func (m Model) footer() string {
 	}
 	if m.detail {
 		focus = "detail"
+		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
+			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
+				return "m merge " + sub.Key + " · tab next ready subtask"
+			}
+			return "tab select ready subtask · esc list"
+		}
 	}
 	return fmt.Sprintf("%s · %s · %s · tab focus · /help", m.branch, check, focus)
 }

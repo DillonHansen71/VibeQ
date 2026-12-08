@@ -36,6 +36,7 @@ func advanceMerge(ctx context.Context, st *store.Store, repo string, task store.
 	if err != nil {
 		return err
 	}
+	cfg = childlessConfig(task, cfg)
 	for n := 0; n < 6; n++ {
 		err := mergeOnce(ctx, st, repo, task, cfg)
 		if errors.Is(err, errRebuild) {
@@ -54,7 +55,7 @@ func advanceMerge(ctx context.Context, st *store.Store, repo string, task store.
 }
 
 func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
-	moved, err := integrateUpstream(repo, task, cfg)
+	moved, err := integrateUpstream(st, repo, task, cfg)
 	if err != nil {
 		return err
 	}
@@ -81,10 +82,10 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	if task.CandidateCommit == "" {
 		return fmt.Errorf("task %s has no candidate commit", task.ID)
 	}
-	landing, err := gitx.PrepareLanding(repo, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
+	landing, err := gitx.PrepareLanding(repo, task.BaseCommit, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
 	if errors.Is(err, gitx.ErrConflict) {
 		if cfg.ConflictPolicy == "rework" {
-			landing, err = reworkConflict(ctx, st, repo, task, cfg, task.CandidateCommit, tip)
+			landing, err = reworkConflict(ctx, st, repo, task, cfg, tip)
 			if err != nil {
 				return err
 			}
@@ -191,6 +192,12 @@ func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, la
 			return err
 		}
 	}
+	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+		if workID != task.ID {
+			return blockSub(st, store.Subtask{ID: workID, ParentID: task.ID}, "merge", "merge", summary, evidence)
+		}
+		return block(st, task.ID, "merge", "merge", summary, evidence)
+	}
 	if err := gitx.UpdateRefCAS(repo, task.TargetBranch, landing, expected); err != nil {
 		if errors.Is(err, gitx.ErrTipMoved) {
 			if err := st.MarkRebuild(attemptID, task.TargetBranch); err != nil {
@@ -216,7 +223,7 @@ func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, la
 
 // reworkConflict replays the candidate onto expected and runs the rework command
 // in the conflicted merge worktree. The returned commit's first parent is expected.
-func reworkConflict(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, candidate, expected string) (string, error) {
+func reworkConflict(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, expected string) (string, error) {
 	if len(cfg.Commands.Rework) == 0 {
 		return "", block(st, task.ID, "rework", "rework", "rework command is not configured", "")
 	}
@@ -224,7 +231,7 @@ func reworkConflict(ctx context.Context, st *store.Store, repo string, task stor
 	if err := gitx.EnsureDetached(repo, wt, expected); err != nil {
 		return "", err
 	}
-	if err := gitx.CherryPick(wt, candidate); err != nil {
+	if err := gitx.CherryPickCandidate(wt, task.BaseCommit, task.CandidateCommit); err != nil {
 		// Leave the conflict in place for the rework command.
 		err = runUntil(ctx, func() error {
 			return runParentRework(ctx, st, repo, task, cfg, wt)

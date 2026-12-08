@@ -22,6 +22,7 @@ import (
 	"vibeq/internal/paths"
 	"vibeq/internal/store"
 	"vibeq/internal/tui"
+	"vibeq/internal/update"
 )
 
 var errWorkerBusy = errors.New("worker already running")
@@ -29,6 +30,19 @@ var errWorkerBusy = errors.New("worker already running")
 // Run is the vibeQ entrypoint. It returns a process exit code.
 func Run(args []string) int {
 	repoFlag, rest := peelRepo(args)
+	if len(rest) > 0 {
+		switch rest[0] {
+		case "version", "--version":
+			if len(rest) != 1 {
+				fmt.Fprintln(os.Stderr, "usage: vibeq version")
+				return 1
+			}
+			fmt.Println("vibeq", update.Current())
+			return 0
+		case "update":
+			return runUpdate(rest[1:])
+		}
+	}
 	repo, err := resolveRepo(repoFlag)
 	if len(rest) == 0 {
 		if err != nil {
@@ -144,7 +158,22 @@ func worker(repo string, args []string) int {
 	if *once {
 		runErr = engine.RunOnce(ctx, repo)
 	} else {
-		runErr = engine.Run(ctx, repo)
+		// A running executable keeps its old inode across atomic replacement.
+		// Hand off only between jobs, after closing the store in engine.Run.
+		path, pathErr := update.Executable()
+		original, statErr := os.Stat(path)
+		replaced := func() bool {
+			if pathErr != nil || statErr != nil {
+				return false
+			}
+			current, err := os.Stat(path)
+			return err == nil && !os.SameFile(current, original)
+		}
+		runErr = engine.Run(ctx, repo, replaced)
+		if runErr == nil && ctx.Err() == nil {
+			// The worker lock is close-on-exec. The new process reacquires it.
+			runErr = syscall.Exec(path, []string{path, "--repo", repo, "worker"}, os.Environ())
+		}
 	}
 	if errors.Is(runErr, engine.ErrFaultInjected) {
 		fmt.Fprintf(os.Stderr, "fault: %s\n", engine.FaultToken(repo))
@@ -411,6 +440,8 @@ func oneLine(s string) string {
 const usage = `vibeq manages agent changes on a local git branch.
 
   vibeq                              open the TUI
+  vibeq version                      print the installed version and revision
+  vibeq update [--check] [--channel stable|main]
   vibeq init                         discover the repo and write .vibeq/config.json
   vibeq submit [--branch name] [--check cmd] <prompt>
   vibeq worker [--once]              run phases and merges outside the TUI

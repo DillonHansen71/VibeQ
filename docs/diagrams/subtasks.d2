@@ -1,0 +1,66 @@
+direction: down
+
+classes: {
+  step: {
+    style: {
+      border-radius: 8
+      fill: "#f7f3ea"
+      stroke: "#3f3426"
+    }
+  }
+  decision: {
+    shape: diamond
+    style: {
+      fill: "#efe6c9"
+      stroke: "#3f3426"
+    }
+  }
+  git: {
+    shape: hexagon
+    style: {
+      fill: "#e7eef4"
+      stroke: "#243044"
+    }
+  }
+  hold: {
+    style: {
+      border-radius: 8
+      fill: "#f3ddd6"
+      stroke: "#6b2e22"
+    }
+  }
+  done: {
+    style: {
+      border-radius: 8
+      fill: "#d9ead3"
+      stroke: "#1e4d2b"
+      font-color: "#1e4d2b"
+      bold: true
+    }
+  }
+}
+
+rows: "Stored subtasks" {class: step}
+ready: "Dependencies landed, and this child is free?" {class: decision}
+wait: "Wait while other work runs" {class: hold}
+base: "Worktree from the current target tip" {class: git}
+candidate: "Profile work command commits the candidate" {class: git}
+checks: "Review, then the subtask check" {class: step}
+pending: "merge pending" {class: step}
+ask: "Approve the selected child in the TUI or CLI" {class: step}
+last: "Last required subtask?" {class: decision}
+parent: "Router and submitted checks pass on the combined landing?" {class: decision}
+land: "Compare-and-swap this landing onto the branch" {class: git}
+fix: "Request input, rework the child, or add a corrective" {class: hold}
+complete: "Parent completes when every required child has landed" {class: done}
+
+rows -> ready
+ready -> wait: "no"
+ready -> base: "yes"
+base -> candidate -> checks -> pending -> ask -> last
+last -> land: "no"
+last -> parent: "yes"
+parent -> land: "passes"
+parent -> fix: "fails"
+fix -> ready: "corrective or rework, then merge again"
+land -> complete: "when none remain"

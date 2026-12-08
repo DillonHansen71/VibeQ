@@ -1,0 +1,82 @@
+direction: down
+
+classes: {
+  step: {
+    style: {
+      border-radius: 8
+      fill: "#f7f3ea"
+      stroke: "#3f3426"
+    }
+  }
+  decision: {
+    shape: diamond
+    style: {
+      fill: "#efe6c9"
+      stroke: "#3f3426"
+    }
+  }
+  git: {
+    shape: hexagon
+    style: {
+      fill: "#e7eef4"
+      stroke: "#243044"
+    }
+  }
+  hold: {
+    style: {
+      border-radius: 8
+      fill: "#f3ddd6"
+      stroke: "#6b2e22"
+    }
+  }
+  done: {
+    style: {
+      border-radius: 8
+      fill: "#d9ead3"
+      stroke: "#1e4d2b"
+      font-color: "#1e4d2b"
+      bold: true
+    }
+  }
+}
+
+ask: "Merge requested" {class: step}
+queue: "Hold the per-branch queue" {class: step}
+upstream: "Optional upstream fast-forward for a childless parent" {class: git}
+checked: "Target checked out in any worktree?" {class: decision}
+untouched: "Stay merge pending. Leave the checkout untouched." {class: hold}
+prepare: "Apply the full base-to-candidate change to the expected tip" {class: git}
+conflict: "Conflict?" {class: decision}
+policy: "conflict_policy" {class: decision}
+rework: "Rework command commits a resolution" {class: git}
+blocked: "Needs input: merge conflict" {class: hold}
+same: "Tip still the expected commit?" {class: decision}
+rebuild: "Prepare a fresh landing on the new tip" {class: step}
+accept: "Verify acceptance on the landing" {class: step}
+row: "Persist the open merge attempt" {class: step}
+cas: "update-ref compare-and-swap" {class: decision}
+moved: "Tip moved. Rebuild before releasing the queue." {class: step}
+record: "SQLite records delivery once" {class: done}
+publish: "Optional push of this same branch" {class: git}
+
+ask -> queue -> checked
+checked -> untouched: "yes"
+checked -> upstream: "no"
+upstream -> prepare
+prepare -> conflict
+conflict -> policy: "yes"
+conflict -> same: "no"
+policy -> rework: "rework"
+policy -> blocked: "needs_input"
+rework -> same
+same -> rebuild: "no"
+same -> accept: "yes"
+rebuild -> prepare
+accept -> row -> finalcheck
+finalcheck: "Target checked out before ref update?" {class: decision}
+finalcheck -> untouched: "yes"
+finalcheck -> cas: "no"
+cas -> moved: "rejected"
+cas -> record: "accepted"
+moved -> rebuild
+record -> publish

@@ -1,0 +1,53 @@
+direction: down
+
+classes: {
+  step: {
+    style: {
+      border-radius: 8
+      fill: "#f7f3ea"
+      stroke: "#3f3426"
+    }
+  }
+  decision: {
+    shape: diamond
+    style: {
+      fill: "#efe6c9"
+      stroke: "#3f3426"
+    }
+  }
+  store: {
+    shape: cylinder
+    style: {
+      fill: "#e4ece6"
+      stroke: "#243028"
+    }
+  }
+  done: {
+    style: {
+      border-radius: 8
+      fill: "#d9ead3"
+      stroke: "#1e4d2b"
+      font-color: "#1e4d2b"
+      bold: true
+    }
+  }
+}
+
+start: "Worker picks up the queued parent" {class: step}
+empty: "commands.route set?" {class: decision}
+mark: "Mark routed with the default profile" {class: store}
+run: "Run the route command" {class: step}
+count: "Deliverables in the JSON" {class: decision}
+one: "Childless parent. Keep its prompt and commands." {class: store}
+save: "One transaction: subtasks, dependencies, parent check" {class: store}
+resume: "Later ticks read the stored rows" {class: done}
+
+start -> empty
+empty -> mark: "no"
+empty -> run: "yes"
+run -> count
+count -> one: "0 or 1"
+count -> save: "2 or more"
+mark -> resume
+one -> resume
+save -> resume: "routing is not run again"

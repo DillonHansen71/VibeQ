@@ -14,9 +14,6 @@ import (
 )
 
 func advanceSubtasks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
-	if err := st.ReleaseHeldSubtasks(task.ID); err != nil {
-		return err
-	}
 	sub, ok, err := st.NextRunnableSubtask(task.ID)
 	if err != nil {
 		return err
@@ -25,6 +22,17 @@ func advanceSubtasks(ctx context.Context, st *store.Store, repo string, task sto
 		return errIdle
 	}
 	return advanceOneSubtask(ctx, st, repo, task, cfg, sub)
+}
+
+func childAcceptance(task store.Parent, cfg config.Config, sub store.Subtask) []string {
+	if strings.TrimSpace(sub.CheckText) != "" {
+		return []string{"sh", "-c", sub.CheckText}
+	}
+	if len(cfg.Commands.Acceptance) == 0 && task.SubmittedCheck != nil && *task.SubmittedCheck != "" {
+		// Older configurations can omit the project command when submitting an override.
+		return []string{"sh", "-c", *task.SubmittedCheck}
+	}
+	return cfg.Commands.Acceptance
 }
 
 func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
@@ -49,9 +57,7 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 	if len(prof.Work) > 0 {
 		workCfg.Commands.Work = prof.Work
 	}
-	if strings.TrimSpace(sub.CheckText) != "" {
-		workCfg.Commands.Acceptance = []string{"sh", "-c", sub.CheckText}
-	}
+	workCfg.Commands.Acceptance = childAcceptance(task, cfg, sub)
 	if len(workCfg.Commands.Rework) == 0 {
 		workCfg.Commands.Rework = workCfg.Commands.Work
 	}
@@ -150,7 +156,7 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 	if sub.CandidateCommit == "" {
 		return fmt.Errorf("subtask %s has no candidate commit", sub.ID)
 	}
-	landing, err := gitx.PrepareLanding(repo, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
+	landing, err := gitx.PrepareLanding(repo, sub.BaseCommit, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
 	if errors.Is(err, gitx.ErrConflict) {
 		if cfg.ConflictPolicy == "rework" {
 			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, sub, tip)
@@ -181,7 +187,7 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 		return err
 	}
 	if remaining <= 1 {
-		if err := runParentCheck(ctx, st, repo, task, sub, landing); err != nil {
+		if err := runParentChecks(ctx, st, repo, task, cfg, sub, landing); err != nil {
 			return err
 		}
 	}
@@ -235,7 +241,7 @@ func mergeSubtaskOpen(ctx context.Context, st *store.Store, repo string, task st
 		return err
 	}
 	if remaining <= 1 {
-		if err := runParentCheck(ctx, st, repo, task, sub, att.LandingCommit); err != nil {
+		if err := runParentChecks(ctx, st, repo, task, cfg, sub, att.LandingCommit); err != nil {
 			return err
 		}
 	}
@@ -374,9 +380,7 @@ func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, tas
 
 func runSubtaskMergeChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, landing string) error {
 	workCfg := cfg
-	if strings.TrimSpace(sub.CheckText) != "" {
-		workCfg.Commands.Acceptance = []string{"sh", "-c", sub.CheckText}
-	}
+	workCfg.Commands.Acceptance = childAcceptance(task, cfg, sub)
 	wt := paths.Worktree(repo, "merge-"+sub.ID)
 	if landing == sub.CandidateCommit {
 		wt = paths.Worktree(repo, "work-"+sub.ID)
@@ -428,13 +432,33 @@ func runSubtaskRework(ctx context.Context, st *store.Store, repo string, task st
 	return st.SetSubtaskStatus(sub.ID, "running")
 }
 
-func runParentCheck(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask, landing string) error {
+func runParentChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, landing string) error {
 	check, ok, err := st.ParentCheck(task.ID)
-	if err != nil || !ok {
+	if err != nil {
 		return err
 	}
-	hash := store.Hash(check.Text)
-	passed, err := st.HasPassingEvidence(task.ID, "parent_check", landing, hash)
+	if ok {
+		if err := runParentCriterion(ctx, st, repo, task, sub, landing, "parent_check", check.Text, subEnv(task, sub, landing)); err != nil {
+			return err
+		}
+	}
+	// Older snapshots stored --check only as the effective shell command.
+	// Its origin is ambiguous, so retain that check on the combined landing.
+	var submitted string
+	if task.SubmittedCheck != nil {
+		submitted = *task.SubmittedCheck
+	} else if cmd := cfg.Commands.Acceptance; len(cmd) == 3 && cmd[0] == "sh" && cmd[1] == "-c" {
+		submitted = cmd[2]
+	}
+	if submitted == "" {
+		return nil
+	}
+	return runParentCriterion(ctx, st, repo, task, sub, landing, "submitted_check", submitted, envFor(task, landing))
+}
+
+func runParentCriterion(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask, landing, phase, command string, env []string) error {
+	hash := store.Hash(command)
+	passed, err := st.HasPassingEvidence(task.ID, phase, landing, hash)
 	if err != nil {
 		return err
 	}
@@ -448,16 +472,19 @@ func runParentCheck(ctx context.Context, st *store.Store, repo string, task stor
 	if err := gitx.EnsureDetached(repo, wt, landing); err != nil {
 		return err
 	}
-	phaseID, err := st.BeginPhase(task.ID, "parent_check", hash)
+	phaseID, err := st.BeginPhase(task.ID, phase, hash)
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, wt, []string{"sh", "-c", check.Text}, subEnv(task, sub, landing))
+	out, tokens, err := execCmd(ctx, wt, []string{"sh", "-c", command}, env)
 	if err == nil {
 		return st.FinishPhase(phaseID, "passed", landing, "passed "+landing+"\n"+trim(out), hash, tokens)
 	}
 	evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", landing, out, err.Error()))
 	_ = st.FinishPhase(phaseID, "failed", landing, evidence, hash, tokens)
+	if phase == "submitted_check" {
+		return blockSub(st, sub, phase, phase, "submitted acceptance check failed", evidence)
+	}
 	key := fixKeyFrom(out)
 	if key == "" {
 		return blockSub(st, sub, "parent_check", "parent_check", "parent check failed", evidence)
@@ -528,7 +555,7 @@ func reworkSubtaskConflict(ctx context.Context, st *store.Store, repo string, ta
 	if err := gitx.EnsureDetached(repo, wt, expected); err != nil {
 		return "", err
 	}
-	if err := gitx.CherryPick(wt, sub.CandidateCommit); err != nil {
+	if err := gitx.CherryPickCandidate(wt, sub.BaseCommit, sub.CandidateCommit); err != nil {
 		err = runUntil(ctx, func() error {
 			return runSubtaskConflictRework(ctx, st, repo, task, cfg, sub, wt)
 		})

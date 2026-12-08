@@ -155,14 +155,16 @@ func (s *Store) SubtaskByKey(parentID, key string) (Subtask, error) {
 	return scanSubtask(row)
 }
 
-func (s *Store) NextRunnableSubtask(parentID string) (Subtask, bool, error) {
-	row := s.db.QueryRow(`SELECT `+subtaskCols+` FROM subtasks s
-		WHERE s.parent_id = ? AND s.status IN ('queued', 'running', 'rework') AND s.needs_input = 0 AND s.held = 0
+const runnableSubtask = `s.status IN ('queued', 'running', 'rework') AND s.needs_input = 0 AND s.held = 0
 		AND NOT EXISTS (
 			SELECT 1 FROM dependencies d
 			JOIN subtasks dep ON dep.id = d.depends_on
 			WHERE d.subtask_id = s.id AND dep.status != 'complete'
-		)
+		)`
+
+func (s *Store) NextRunnableSubtask(parentID string) (Subtask, bool, error) {
+	row := s.db.QueryRow(`SELECT `+subtaskCols+` FROM subtasks s
+		WHERE s.parent_id = ? AND `+runnableSubtask+`
 		ORDER BY s.created_at LIMIT 1`, parentID)
 	sub, err := scanSubtask(row)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -202,6 +204,9 @@ func (s *Store) OpenCorrective(parentID, corrects string) (Subtask, bool, error)
 }
 
 func (s *Store) NextSubtaskMerge() (Subtask, bool, error) {
+	if err := s.releaseHeldSubtasks(); err != nil {
+		return Subtask{}, false, err
+	}
 	row := s.db.QueryRow(`SELECT ` + subtaskCols + ` FROM subtasks
 		WHERE status = 'merge_pending' AND merge_requested = 1 AND needs_input = 0 AND held = 0
 		ORDER BY updated_at LIMIT 1`)
@@ -236,13 +241,13 @@ func (s *Store) HoldSubtask(id string) error {
 	return err
 }
 
-// ReleaseHeldSubtasks resumes held merges once every corrective subtask has landed.
-func (s *Store) ReleaseHeldSubtasks(parentID string) error {
-	_, err := s.db.Exec(`UPDATE subtasks SET held = 0, merge_requested = 1, updated_at = ?
-		WHERE parent_id = ? AND held = 1
+// releaseHeldSubtasks resumes held merges once every corrective subtask has landed.
+func (s *Store) releaseHeldSubtasks() error {
+	_, err := s.db.Exec(`UPDATE subtasks AS held_sub SET held = 0, merge_requested = 1, updated_at = ?
+		WHERE held = 1
 		AND NOT EXISTS (
-			SELECT 1 FROM subtasks c WHERE c.parent_id = ? AND c.corrective = 1 AND c.status != 'complete'
-		)`, Now(), parentID, parentID)
+			SELECT 1 FROM subtasks c WHERE c.parent_id = held_sub.parent_id AND c.corrective = 1 AND c.status != 'complete'
+		)`, Now())
 	return err
 }
 
