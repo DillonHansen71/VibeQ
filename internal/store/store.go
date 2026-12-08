@@ -100,6 +100,7 @@ type PhaseAttempt struct {
 }
 
 type InputRequest struct {
+	SubtaskID         string `json:"subtask_id,omitempty"`
 	ID                string `json:"id"`
 	ParentID          string `json:"parent_id"`
 	Phase             string `json:"phase"`
@@ -261,7 +262,7 @@ func (s *Store) ListParents() ([]Parent, error) {
 
 func (s *Store) NextActionable() (Parent, bool, error) {
 	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents p
-		WHERE p.status IN ('queued', 'running') AND (
+		WHERE p.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM input_requests i WHERE i.parent_id = p.id AND i.subtask_id IS NULL AND i.status = 'open') AND (
 			(p.needs_input = 0 AND NOT EXISTS (SELECT 1 FROM subtasks WHERE parent_id = p.id))
 			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.parent_id = p.id AND ` + runnableSubtask + `)
 		)
@@ -348,6 +349,13 @@ func (s *Store) ResolveRetry(id string) error {
 	var n int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM input_requests WHERE parent_id = ? AND status = 'open'`, id).Scan(&n); err != nil {
 		return err
+	}
+	var awaitingPlan bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests WHERE parent_id=? AND status='open' AND phase='plan')`, id).Scan(&awaitingPlan); err != nil {
+		return err
+	}
+	if awaitingPlan {
+		return fmt.Errorf("review the proposed plan, then approve it or request a revision")
 	}
 	if n == 0 {
 		return fmt.Errorf("task %s has no open input", id)
@@ -595,7 +603,7 @@ func (s *Store) OpenInput(in InputRequest) error {
 }
 
 func (s *Store) ListOpenInputs() ([]InputRequest, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, phase, blocked_transition, summary, IFNULL(evidence, ''), status,
+	rows, err := s.db.Query(`SELECT id, parent_id, IFNULL(subtask_id,''), phase, blocked_transition, summary, IFNULL(evidence, ''), status,
 		IFNULL(response, ''), created_at, IFNULL(resolved_at, '')
 		FROM input_requests WHERE status = 'open' ORDER BY created_at`)
 	if err != nil {
@@ -869,7 +877,7 @@ func scanPhase(row scanner) (PhaseAttempt, error) {
 
 func scanInput(row scanner) (InputRequest, error) {
 	var in InputRequest
-	err := row.Scan(&in.ID, &in.ParentID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt)
+	err := row.Scan(&in.ID, &in.ParentID, &in.SubtaskID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt)
 	return in, err
 }
 

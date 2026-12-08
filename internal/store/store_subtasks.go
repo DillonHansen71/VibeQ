@@ -33,7 +33,7 @@ func (s *Store) MarkRouted(id, profile string) error {
 
 // SaveRouting persists subtasks, dependencies, and the parent check in one transaction.
 // A second call is a no-op once the parent is already routed.
-func (s *Store) SaveRouting(parentID, profile, parentCheck string, subs []Subtask) error {
+func (s *Store) SaveRouting(parentID, profile, parentCheck string, subs []Subtask, proposal ...Criterion) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -74,6 +74,14 @@ func (s *Store) SaveRouting(parentID, profile, parentCheck string, subs []Subtas
 			if _, err := tx.Exec(`INSERT INTO dependencies (subtask_id, depends_on) VALUES (?, ?)`, ids[sub.Key], depID); err != nil {
 				return err
 			}
+		}
+	}
+	for _, c := range proposal {
+		if c.Text == "" {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO criteria (id,parent_id,kind,text,hash) VALUES (?,?,?,?,?)`, NewID(), parentID, c.Kind, c.Text, Hash(c.Text)); err != nil {
+			return err
 		}
 	}
 	if parentCheck != "" {
@@ -431,7 +439,9 @@ func (s *Store) FinalizeSubtask(attemptID, subtaskID, parentID, landing string) 
 		}
 		if checks > 0 {
 			var passed int
-			if err := tx.QueryRow(`SELECT COUNT(*) FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL AND phase = 'parent_check' AND status = 'passed'`, parentID).Scan(&passed); err != nil {
+			if err := tx.QueryRow(`SELECT COUNT(*) FROM phase_attempts a JOIN parents p ON p.id = a.parent_id
+                WHERE a.parent_id = ? AND a.subtask_id IS NULL AND a.phase = 'parent_check' AND a.commit_id = ?
+                AND a.status = CASE WHEN p.mode = 'vibe-max' THEN 'skipped' ELSE 'passed' END`, parentID, landing).Scan(&passed); err != nil {
 				return err
 			}
 			if passed == 0 {

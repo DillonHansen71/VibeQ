@@ -37,6 +37,9 @@ func advanceMerge(ctx context.Context, st *store.Store, repo string, task store.
 		return err
 	}
 	cfg = childlessConfig(task, cfg)
+	if err := applySinglePlan(st, &task, &cfg); err != nil {
+		return err
+	}
 	for n := 0; n < 6; n++ {
 		err := mergeOnce(ctx, st, repo, task, cfg)
 		if errors.Is(err, errRebuild) {
@@ -158,6 +161,9 @@ func mergeOpen(ctx context.Context, st *store.Store, repo string, task store.Par
 }
 
 func runMergeChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, landing string) error {
+	if task.Mode == config.VibeMax {
+		return st.SkipPhases(task.ID, "", landing, "merge_acceptance")
+	}
 	wt := paths.Worktree(repo, "merge-"+task.ID)
 	if landing == task.CandidateCommit {
 		wt = paths.Worktree(repo, "work-"+task.ID)

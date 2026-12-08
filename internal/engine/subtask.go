@@ -81,13 +81,19 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 			return err
 		}
 	}
+	if task.Mode == config.VibeMax {
+		if err := st.SkipPhases(task.ID, sub.ID, sub.CandidateCommit, "model_review", "acceptance"); err != nil {
+			return err
+		}
+		return st.SetSubtaskStatus(sub.ID, "merge_pending")
+	}
 	reviewed, ok, err := st.PassedCommitSub(sub.ID, "model_review")
 	if err != nil {
 		return err
 	}
 	if !ok || reviewed != sub.CandidateCommit {
-		if err := runUntil(ctx, func() error { return runSubtaskReview(ctx, st, repo, task, workCfg, sub) }); err != nil {
-			return err
+		if err := runSubtaskReview(ctx, st, repo, task, workCfg, sub); err != nil {
+			return retrySubtaskCandidate(st, sub, cfg, err)
 		}
 	}
 	accepted, ok, err := st.PassedCommitSub(sub.ID, "acceptance")
@@ -95,13 +101,21 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 		return err
 	}
 	if !ok || accepted != sub.CandidateCommit {
-		if err := runUntil(ctx, func() error {
-			return runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, paths.Worktree(repo, "work-"+sub.ID), sub.CandidateCommit, "acceptance")
-		}); err != nil {
-			return err
+		if err := runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, paths.Worktree(repo, "work-"+sub.ID), sub.CandidateCommit, "acceptance"); err != nil {
+			return retrySubtaskCandidate(st, sub, cfg, err)
 		}
 	}
 	return st.SetSubtaskStatus(sub.ID, "merge_pending")
+}
+
+func retrySubtaskCandidate(st *store.Store, sub store.Subtask, cfg config.Config, failure error) error {
+	if !errors.Is(failure, errRetry) {
+		return failure
+	}
+	if len(cfg.Commands.Rework) == 0 {
+		return nil
+	}
+	return st.SetSubtaskStatus(sub.ID, "rework")
 }
 
 func advanceSubtaskMerge(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask) error {
@@ -379,6 +393,9 @@ func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, tas
 }
 
 func runSubtaskMergeChecks(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask, landing string) error {
+	if task.Mode == config.VibeMax {
+		return st.SkipPhases(task.ID, sub.ID, landing, "merge_acceptance")
+	}
 	workCfg := cfg
 	workCfg.Commands.Acceptance = childAcceptance(task, cfg, sub)
 	wt := paths.Worktree(repo, "merge-"+sub.ID)
@@ -457,6 +474,9 @@ func runParentChecks(ctx context.Context, st *store.Store, repo string, task sto
 }
 
 func runParentCriterion(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask, landing, phase, command string, env []string) error {
+	if task.Mode == config.VibeMax {
+		return st.SkipPhases(task.ID, "", landing, phase)
+	}
 	hash := store.Hash(command)
 	passed, err := st.HasPassingEvidence(task.ID, phase, landing, hash)
 	if err != nil {
@@ -627,8 +647,10 @@ func blockSub(st *store.Store, sub store.Subtask, phase, transition, summary, ev
 func subEnv(task store.Parent, sub store.Subtask, commit string) []string {
 	return []string{
 		"VIBEQ_PROMPT=" + sub.Prompt,
+		"VIBEQ_MODE=" + task.Mode,
 		"VIBEQ_TASK_ID=" + sub.ID,
 		"VIBEQ_PARENT_ID=" + task.ID,
+		"VIBEQ_PARENT_PROMPT=" + task.Prompt,
 		"VIBEQ_BRANCH=" + task.TargetBranch,
 		"VIBEQ_BASE=" + sub.BaseCommit,
 		"VIBEQ_COMMIT=" + commit,

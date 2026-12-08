@@ -29,26 +29,31 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
-	repo         string
-	branch       string
-	branches     []string
-	checkoutHint string
-	updateNotice string
-	childID      string
-	check        string
-	profile      string
-	discovered   []string
-	focus        int
-	prompt       textinput.Model
-	snap         store.Snapshot
-	order        []string
-	cursor       int
-	detail       bool
-	scroll       int
-	help         bool
-	flash        string
-	width        int
-	height       int
+	repo          string
+	branch        string
+	branches      []string
+	checkoutHint  string
+	updateNotice  string
+	childID       string
+	check         string
+	mode          string
+	revision      textinput.Model
+	revisionID    string
+	detachRequest string
+	detachPath    string
+	profile       string
+	discovered    []string
+	focus         int
+	prompt        textinput.Model
+	snap          store.Snapshot
+	order         []string
+	cursor        int
+	detail        bool
+	scroll        int
+	help          bool
+	flash         string
+	width         int
+	height        int
 }
 
 var (
@@ -69,7 +74,7 @@ func New(repo string) Model {
 	ti.CharLimit = 4000
 	ti.Width = 72
 	ti.Focus()
-	m := Model{repo: repo, prompt: ti, width: 80, height: 24, focus: focusPrompt, branch: "main"}
+	m := Model{repo: repo, prompt: ti, width: 80, height: 24, focus: focusPrompt, branch: "main", mode: config.Vibing}
 	if b, err := gitx.CurrentBranch(repo); err == nil {
 		m.branch = b
 	} else if branches, err := gitx.Branches(repo); err == nil && len(branches) > 0 {
@@ -96,6 +101,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.height = msg.Height
 		m.width = max(m.width, 1)
 		m.prompt.Width = max(1, m.width-4)
+		m.revision.Width = max(1, m.width-12)
 		return m, nil
 	case updateNoticeMsg:
 		m.updateNotice = string(msg)
@@ -105,6 +111,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.schedule()
 	case tea.KeyMsg:
 		return m.onKey(msg)
+	}
+	if m.revisionID != "" {
+		var cmd tea.Cmd
+		m.revision, cmd = m.revision.Update(msg)
+		return m, cmd
 	}
 	if m.focus == focusPrompt && !m.detail {
 		var cmd tea.Cmd
@@ -202,10 +213,53 @@ func (m *Model) cycleReadyChild(dir int) {
 }
 
 func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.detachRequest != "" {
+		if msg.String() == "y" {
+			m.confirmDetach()
+		} else if msg.String() != "esc" && msg.String() != "n" {
+			return m, nil
+		}
+		m.detachRequest = ""
+		m.detachPath = ""
+		return m, nil
+	}
+	if m.revisionID != "" {
+		switch msg.String() {
+		case "esc":
+			m.revisionID = ""
+		case "enter":
+			if feedback := strings.TrimSpace(m.revision.Value()); feedback != "" {
+				m.respondPlan(m.revisionID, feedback)
+			}
+		default:
+			var cmd tea.Cmd
+			m.revision, cmd = m.revision.Update(msg)
+			return m, cmd
+		}
+		return m, nil
+	}
 	switch msg.String() {
 	case "esc", "q":
 		m.detail = false
 		return m, nil
+	case "d":
+		if in, path := m.cleanCheckout(); path != "" {
+			m.detachRequest = in.ID
+			m.detachPath = path
+		}
+	case "a", "e":
+		if request := m.planRequest(); request != "" {
+			if msg.String() == "a" {
+				m.respondPlan(request, "")
+			} else {
+				m.revisionID = request
+				m.revision = textinput.New()
+				m.revision.Prompt = "Revision> "
+				m.revision.Placeholder = "Describe the changes you want"
+				m.revision.Width = max(1, m.width-12)
+				return m, m.revision.Focus()
+			}
+		}
 	case "tab":
 		m.cycleReadyChild(1)
 	case "shift+tab":
@@ -224,6 +278,70 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
+// Only offer an in-app detach for a single clean checkout blocker.
+func (m Model) cleanCheckout() (store.InputRequest, string) {
+	if task := m.selected(); task != nil {
+		ins := inputsFor(m.snap, task.ID)
+		if len(ins) == 1 && ins[0].Phase == "merge" {
+			path, ok := strings.CutSuffix(strings.TrimSuffix(ins[0].Evidence, "\n"), "\nclean checkout")
+			if ok && ins[0].Summary == "target branch "+task.TargetBranch+" is checked out at "+path {
+				return ins[0], path
+			}
+		}
+	}
+	return store.InputRequest{}, ""
+}
+
+func (m *Model) confirmDetach() {
+	m.reload()
+	in, path := m.cleanCheckout()
+	if in.ID != m.detachRequest || path != m.detachPath {
+		m.flash = "Checkout request changed. Review the current blocker."
+		return
+	}
+	if err := gitx.DetachCleanTarget(m.repo, m.selected().TargetBranch, path); err != nil {
+		m.flash = err.Error()
+		return
+	}
+	m.retry()
+}
+
+func (m Model) planRequest() string {
+	if task := m.selected(); task != nil {
+		for _, in := range inputsFor(m.snap, task.ID) {
+			if in.Phase == "plan" {
+				return in.ID
+			}
+		}
+	}
+	return ""
+}
+
+func (m *Model) respondPlan(request, feedback string) {
+	task := m.selected()
+	if task == nil || m.planRequest() != request {
+		m.flash = "Plan changed. Reopen the current proposal."
+		m.revisionID = ""
+		return
+	}
+	st, err := store.Open(m.repo)
+	if err == nil {
+		defer st.Close()
+		err = st.RespondPlan(task.ID, request, feedback)
+	}
+	if err != nil {
+		m.flash = err.Error()
+		return
+	}
+	m.revisionID = ""
+	m.flash = "Plan approved"
+	if feedback != "" {
+		m.flash = "Revision requested"
+	}
+	m.scroll = 0
+	m.reload()
+}
+
 func (m Model) submit() (tea.Model, tea.Cmd) {
 	text := strings.TrimSpace(m.prompt.Value())
 	if text == "" {
@@ -234,7 +352,7 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.prompt.SetValue("")
 		return m, nil
 	}
-	id, err := engine.Submit(m.repo, m.branch, text, m.check)
+	id, err := engine.Submit(m.repo, m.branch, text, m.check, m.mode)
 	if err != nil {
 		m.flash = err.Error()
 		return m, nil
@@ -255,6 +373,14 @@ func (m *Model) applySlash(text string) {
 	switch fields[0] {
 	case "/help", "/h":
 		m.help = !m.help
+	case "/mode":
+		mode, err := config.ParseMode(arg)
+		if err != nil {
+			m.flash = err.Error()
+			return
+		}
+		m.mode = mode
+		m.flash = "Submission mode: " + mode
 	case "/branch":
 		if arg == "" {
 			m.flash = "usage: /branch name"
@@ -328,6 +454,19 @@ func (m *Model) retry() {
 	if task == nil {
 		m.flash = "no task selected"
 		return
+	}
+	for _, in := range inputsFor(m.snap, task.ID) {
+		if in.IsCheckoutBlock() {
+			paths, err := gitx.BranchCheckoutPaths(m.repo, task.TargetBranch)
+			if err != nil {
+				m.flash = err.Error()
+				return
+			}
+			if len(paths) > 0 {
+				m.flash = "Still checked out. Open task details to release " + task.TargetBranch + " before retrying."
+				return
+			}
+		}
 	}
 	st, err := store.Open(m.repo)
 	if err != nil {
@@ -443,15 +582,22 @@ func (m Model) View() string {
 	if m.updateNotice != "" {
 		header += "\n" + titleStyle.Render(trunc(m.updateNotice, width))
 	}
-	if m.checkoutHint != "" {
+	if !m.detail && m.checkoutHint != "" {
 		header += "\n" + warnStyle.Render(trunc(m.checkoutHint, width))
 	}
 	if m.flash != "" {
 		header += "\n" + warnStyle.Render(trunc(oneLine(m.flash), width))
 	}
+	entry := m.prompt.View()
+	if m.detail {
+		entry = ""
+	}
+	if m.revisionID != "" {
+		entry = m.revision.View()
+	}
 	footer := []string{
 		ruleStyle.Render(strings.Repeat("─", width)),
-		m.prompt.View(),
+		entry,
 		mutedStyle.Render(trunc(m.footer(), width)),
 	}
 	// Reserve a visible task row even when a resize leaves little room for chrome.
@@ -478,9 +624,13 @@ func (m Model) header(width int) string {
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
-	left := titleStyle.Render("vibeQ") + "  " + name + "  " + m.branch + "  vibing"
-	if m.profile != "" {
-		left += "  " + m.profile
+	branch, mode, profile := m.branch, m.mode, m.profile
+	if task := m.selected(); m.detail && task != nil {
+		branch, mode, profile = task.TargetBranch, task.Mode, task.Profile
+	}
+	left := titleStyle.Render("vibeQ") + "  " + name + "  " + branch + "  " + mode
+	if profile != "" {
+		left += "  " + profile
 	}
 	line := trunc(left, width)
 	extra := ""
@@ -551,7 +701,23 @@ func (m Model) detailView(width, limit int) string {
 	}
 	var lines []string
 	lines = append(lines, titleStyle.Render(oneLine(full.Prompt)))
-	lines = append(lines, mutedStyle.Render(fmt.Sprintf("%s  %s  %s  base %s", full.ID, statusLabel(groupKey(full.Parent)), full.TargetBranch, shortHash(full.BaseCommit))))
+	lines = append(lines, mutedStyle.Render(fmt.Sprintf("%s  %s  %s  base %s", full.ID, statusLabel(groupKey(full.Parent)), full.TargetBranch+"  "+full.Mode, shortHash(full.BaseCommit))))
+	if m.detachRequest != "" {
+		text := "Detach HEAD at its current commit in " + m.detachPath + " and retry the merge into " + full.TargetBranch + "?"
+		return lipgloss.NewStyle().Width(width).Render(text)
+	}
+	for _, in := range inputsFor(m.snap, full.ID) {
+		step := in.BlockedTransition
+		for _, sub := range full.Subtasks {
+			if sub.ID == in.SubtaskID {
+				step = sub.Key + " · " + step
+				break
+			}
+		}
+		details := "Waiting for " + step + "\n" + in.Summary + "\n" + in.RecoveryHint() + "\n" + strings.TrimSpace(in.Evidence)
+		lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(strings.TrimSpace(details)), "\n")...)
+		lines = append(lines, "")
+	}
 	if full.CandidateCommit != "" {
 		lines = append(lines, "candidate  "+shortHash(full.CandidateCommit))
 	}
@@ -603,20 +769,6 @@ func (m Model) detailView(width, limit int) string {
 			lines = append(lines, mutedStyle.Render(trunc("    "+ev, width)))
 		}
 	}
-	ins := inputsFor(m.snap, full.ID)
-	if len(ins) > 0 {
-		lines = append(lines, "")
-		lines = append(lines, badStyle.Render("needs input"))
-		for _, in := range ins {
-			lines = append(lines, badStyle.Render(trunc("  "+in.Summary, width)))
-			if in.Evidence != "" {
-				for _, line := range strings.Split(strings.TrimSpace(in.Evidence), "\n") {
-					lines = append(lines, trunc("  "+line, width))
-				}
-			}
-			lines = append(lines, mutedStyle.Render("  r  retry"))
-		}
-	}
 	for _, att := range m.snap.Merges {
 		if att.ParentID != full.ID {
 			continue
@@ -633,6 +785,7 @@ func (m Model) detailView(width, limit int) string {
 
 func (m Model) helpView(width int) string {
 	text := []string{
+		" /mode <mode>      vibes, vibing (default), or vibe-max",
 		" /branch <name>    target branch for the next prompt",
 		" /check <command>  acceptance command for the next prompt",
 		" /check            clear the acceptance override",
@@ -664,12 +817,31 @@ func (m Model) footer() string {
 	}
 	if m.detail {
 		focus = "detail"
+		if m.detachRequest != "" {
+			return "y detach and retry · n cancel"
+		}
+		if _, path := m.cleanCheckout(); path != "" {
+			return "d detach and retry · r retry after manual switch · esc list"
+		}
+		if m.revisionID != "" {
+			return "enter send revision · esc cancel"
+		}
+		if m.planRequest() != "" {
+			return "a approve plan · e request changes · ↑↓ scroll · esc list"
+		}
+		if task := m.selected(); task != nil && task.NeedsInput {
+			return "r retry after fixing blocker · ↑↓ scroll · esc list"
+		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
 			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
 				return "m merge " + sub.Key + " · tab next ready subtask"
 			}
 			return "tab select ready subtask · esc list"
 		}
+		if task := m.selected(); task != nil && task.Status == "merge_pending" && !task.MergeRequested {
+			return "m request merge · ↑↓ scroll · esc list"
+		}
+		return "↑↓ scroll · esc list"
 	}
 	return fmt.Sprintf("%s · %s · %s · tab focus · /help", m.branch, check, focus)
 }

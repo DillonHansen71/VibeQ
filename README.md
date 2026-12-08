@@ -56,10 +56,18 @@ The default work command writes the prompt into `.vibeq-change.md`, and the work
 
 Run `./vibeq` in a terminal. It opens the prompt and starts a background worker. Closing the TUI leaves the worker processing queued work. Its output goes to `.vibeq/worker.log`.
 
+Choose a mode with `/mode vibes`, `/mode vibing`, or `/mode vibe-max`. The selection applies to subsequent prompts in this TUI session. Every mode waits for an explicit merge.
+
+| Mode | Before work | After work |
+| --- | --- | --- |
+| Vibes | Review the proposed outcome, checks, and assignments. Open task details and press `a` to approve or `e` to type a revision. Enter sends it for another round of planning. | Run model review and acceptance. |
+| Vibing (default) | Save the checklist and start work automatically. | Run model review and acceptance. |
+| Vibe MAX | Dispatch work directly. | Record review and acceptance as skipped, including checks at merge time. |
+
 1. **Choose a target.** The header starts on the current branch, or the first local branch on a detached HEAD. Use Ctrl+B to cycle branches or enter `/branch vibeq-demo` to select an existing branch by name. The header shows where the target is checked out. Switch that worktree away from the target before merging.
 2. **Submit a prompt.** To set a one-time acceptance check, enter `/check test -s .vibeq-change.md`, then type your prompt and press Enter. A successful enqueue clears the prompt and check. A failed enqueue keeps both so you can retry. Enter `/check` alone to clear the override.
 3. **Approve the change.** Press Tab to focus the list, select a task, and press Enter for details. For a childless task, press `m` to request its merge. For a routed parent, use Tab or Shift+Tab to cycle ready children. The footer names the child that `m` will merge. You can approve another child once its dependencies have landed.
-4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. For a checked-out target, switch away in the indicated worktree, then press `r`. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
+4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. For a single clean checkout, press `d`, review the path and branch, and press `y` to detach HEAD at its current commit and retry. You can also run `git switch --detach` in the listed worktree and press `r`. Once the task lands, switch back to the target branch to see the result. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
 
 | Key | Prompt | Task list | Task detail |
 | --- | --- | --- | --- |
@@ -84,12 +92,13 @@ Use `./vibeq --repo /path/to/project <command>` to select another repository. Fr
 | Command | Effect |
 | --- | --- |
 | `init` | Create the project configuration and local state directories. |
-| `submit [--branch name] [--check cmd] <prompt>` | Queue a parent and print its ID. Save the target tip, config snapshot, and optional acceptance override. |
+| `submit [--mode mode] [--branch name] [--check cmd] <prompt>` | Queue a parent and print its ID. Save the target tip, config snapshot, and optional acceptance override. |
 | `worker [--once]` | Run the queue. With `--once`, process currently runnable work and exit. One worker holds the lock per project. |
 | `status [--json]` | List parent IDs, states, branches, and prompts. JSON includes child IDs, phase evidence, input requests, and merge attempts. |
 | `merge <id>` | Request the merge of a ready childless parent or an individual ready child. |
+| `approve <id>` / `revise <id> <changes>` | Approve the pending Vibes plan or request another proposal. |
 | `retry <id>` | Resolve open input for the specified parent or child and resume its blocked work. |
-| `schedule add [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>` | Store a prompt and make its first occurrence due immediately. |
+| `schedule add [--mode mode] [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>` | Store a prompt and make its first occurrence due immediately. |
 
 A schedule keeps one active parent while that parent is queued, running, or awaiting merge. Once it finishes, the next worker tick can start another occurrence. The timezone and missed-run fields are stored as metadata. The current CLI offers no interval or calendar expression.
 

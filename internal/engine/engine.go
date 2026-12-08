@@ -36,8 +36,12 @@ var (
 	errIdle          = errors.New("idle")
 )
 
-// Submit records a childless parent in Vibing mode. The worker performs the phases.
-func Submit(repo, branch, prompt, check string) (string, error) {
+// Submit queues a prompt in the selected mode.
+func Submit(repo, branch, prompt, check, mode string) (string, error) {
+	mode, err := config.ParseMode(mode)
+	if err != nil {
+		return "", err
+	}
 	top, err := gitx.Top(repo)
 	if err != nil {
 		return "", err
@@ -71,7 +75,10 @@ func Submit(repo, branch, prompt, check string) (string, error) {
 		return "", err
 	}
 	check = strings.TrimSpace(check)
-	if len(cfg.Commands.Work) == 0 || len(cfg.Commands.Review) == 0 || (len(cfg.Commands.Acceptance) == 0 && check == "") {
+	if len(cfg.Commands.Work) == 0 {
+		return "", fmt.Errorf("config commands.work is required")
+	}
+	if mode != config.VibeMax && (len(cfg.Commands.Review) == 0 || (len(cfg.Commands.Acceptance) == 0 && check == "")) {
 		return "", fmt.Errorf("config commands.work, commands.review, and commands.acceptance are required")
 	}
 	raw, err := json.Marshal(cfg)
@@ -87,7 +94,7 @@ func Submit(repo, branch, prompt, check string) (string, error) {
 	err = st.InsertParent(store.Parent{
 		ID:             id,
 		Prompt:         prompt,
-		Mode:           "vibing",
+		Mode:           mode,
 		TargetBranch:   branch,
 		Status:         "queued",
 		Profile:        cfg.Profile.Name,
@@ -329,12 +336,29 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 	if err != nil {
 		return err
 	}
+	if task.Mode == config.Vibes {
+		approved, err := st.PhasePassed(task.ID, "plan")
+		if err != nil {
+			return err
+		}
+		if !approved {
+			return proposePlan(st, task, cfg, subs)
+		}
+	}
+	if task.Mode == config.Vibing {
+		if err := saveChecklist(st, task, childlessConfig(task, cfg)); err != nil {
+			return err
+		}
+	}
 	if len(subs) > 0 {
 		return advanceSubtasks(ctx, st, repo, task, cfg)
 	}
 	cfg = childlessConfig(task, cfg)
-	if err := saveChecklist(st, task, cfg); err != nil {
+	if err := applySinglePlan(st, &task, &cfg); err != nil {
 		return err
+	}
+	if work := findProfile(cfg, task.Profile).Work; len(work) > 0 {
+		cfg.Commands.Work = work
 	}
 	if task.CandidateCommit == "" {
 		commit, ok, err := st.PassedCommit(task.ID, "work")
@@ -352,32 +376,60 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		if err := runUntil(ctx, func() error { return runWork(ctx, st, repo, task, cfg) }); err != nil {
 			return err
 		}
-		task, err = st.GetParent(task.ID)
+		updated, err := st.GetParent(task.ID)
 		if err != nil {
 			return err
 		}
+		task.CandidateCommit = updated.CandidateCommit
 	}
-	passed, err := st.PhasePassed(task.ID, "model_review")
-	if err != nil {
-		return err
-	}
-	if !passed {
-		if err := runUntil(ctx, func() error { return runReview(ctx, st, repo, task, cfg) }); err != nil {
+	if task.Mode == config.VibeMax {
+		if err := st.SkipPhases(task.ID, "", task.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
 		}
+		return st.SetStatus(task.ID, "merge_pending")
 	}
-	passed, err = st.PhasePassed(task.ID, "acceptance")
+	reviewed, ok, err := st.PassedCommit(task.ID, "model_review")
 	if err != nil {
 		return err
 	}
-	if !passed {
-		if err := runUntil(ctx, func() error {
-			return runAcceptance(ctx, st, repo, task, cfg, paths.Worktree(repo, "work-"+task.ID), task.CandidateCommit, "acceptance")
-		}); err != nil {
-			return err
+	if !ok || reviewed != task.CandidateCommit {
+		if err := runReview(ctx, st, repo, task, cfg); err != nil {
+			return retryCandidate(ctx, st, repo, task, cfg, err)
+		}
+	}
+	accepted, ok, err := st.PassedCommit(task.ID, "acceptance")
+	if err != nil {
+		return err
+	}
+	if !ok || accepted != task.CandidateCommit {
+		if err := runAcceptance(ctx, st, repo, task, cfg, paths.Worktree(repo, "work-"+task.ID), task.CandidateCommit, "acceptance"); err != nil {
+			return retryCandidate(ctx, st, repo, task, cfg, err)
 		}
 	}
 	return st.SetStatus(task.ID, "merge_pending")
+}
+
+// A failed candidate phase with retries left can dispatch the configured
+// rework command. The next tick verifies the resulting commit from the start.
+func retryCandidate(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, failure error) error {
+	if !errors.Is(failure, errRetry) {
+		return failure
+	}
+	if len(cfg.Commands.Rework) == 0 {
+		return nil
+	}
+	wt := paths.Worktree(repo, "work-"+task.ID)
+	if err := gitx.EnsureDetached(repo, wt, task.CandidateCommit); err != nil {
+		return err
+	}
+	if err := runUntil(ctx, func() error { return runParentRework(ctx, st, repo, task, cfg, wt) }); err != nil {
+		return err
+	}
+	head, err := gitx.Head(wt)
+	if err != nil {
+		return err
+	}
+	return st.SetCandidate(task.ID, head)
 }
 
 func runUntil(ctx context.Context, fn func() error) error {
@@ -638,6 +690,7 @@ func parseTokens(out string) *int {
 func envFor(task store.Parent, commit string) []string {
 	return []string{
 		"VIBEQ_PROMPT=" + task.Prompt,
+		"VIBEQ_MODE=" + task.Mode,
 		"VIBEQ_TASK_ID=" + task.ID,
 		"VIBEQ_BRANCH=" + task.TargetBranch,
 		"VIBEQ_BASE=" + task.BaseCommit,

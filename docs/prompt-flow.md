@@ -11,13 +11,15 @@ Source: [`diagrams/overview.d2`](diagrams/overview.d2).
 Submission checks that the branch exists and reads `refs/heads/<branch>`. The worker saves these fields on the parent.
 
 - status `queued`
-- mode `vibing`
+- the selected mode, defaulting to `vibing`
 - the prompt, the target branch, and the base commit
 - a JSON snapshot of the config and the separate acceptance override from `--check` or `/check` when you set one
 
 The CLI prints the task id. The TUI flashes `queued <id>`. The parent is childless at this moment. Routing, which may add subtasks, happens on the worker.
 
-A schedule uses the same insert. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. When that parent leaves those states, the row is still due, and the next tick creates another parent on the same branch. Later ticks dispatch runnable work.
+Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes router receives recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. Vibing dispatches automatically with a checklist. Vibe MAX dispatches automatically and records verification as skipped on the candidate and landing, including the final parent check.
+
+A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. When that parent leaves those states, the row is still due, and the next tick creates another parent on the same branch. Later ticks dispatch runnable work.
 
 ## One deliverable
 
@@ -38,10 +40,11 @@ The candidate is the final worktree commit. A harness can create several commits
 | Variable | Value passed to the command |
 | --- | --- |
 | `VIBEQ_PROMPT`, `VIBEQ_TASK_ID` | Prompt and ID of the parent or child whose command is running. |
+| `VIBEQ_MODE` | Mode recorded on the parent. |
 | `VIBEQ_BRANCH` | Selected local target branch. |
 | `VIBEQ_BASE` | Recorded starting commit for that parent or child. |
 | `VIBEQ_COMMIT` | Commit supplied for the phase, such as the reviewed candidate or the landing under test. |
-| `VIBEQ_PARENT_ID`, `VIBEQ_PROFILE` | Owning parent and assigned profile for child commands. |
+| `VIBEQ_PARENT_ID`, `VIBEQ_PROFILE` | Owning parent and assigned profile for child commands. The full parent prompt, including plan revisions, is available as `VIBEQ_PARENT_PROMPT`. |
 
 ## Routing
 
@@ -65,7 +68,7 @@ The route command runs in the project directory with the parent prompt and recor
 
 Each deliverable needs a `key` and a `prompt`. `profile` selects an entry in `profiles` (or the top-level `profile` when the name matches). An unknown profile name is stored with harness `command`. `check` becomes that subtask's acceptance command (`sh -c`). `depends_on` lists keys that must land on the target first. `parent_check` is the command run on the landing of the last required subtask.
 
-Zero or one deliverable stays a childless parent. One deliverable may store its profile name on the parent. The parent still runs the snapshotted `commands.work`, `commands.review`, and `commands.acceptance`. `profile.work` is used when a subtask runs.
+Zero or one deliverable stays a childless parent. One deliverable may store its profile name on the parent. In Vibes mode its instructions, deliverable check, and parent check appear in the proposal. Approval binds those instructions and checks to the childless task. For both a childless task and a subtask, the assigned profile’s work command overrides the project work command when present.
 
 Two or more deliverables are inserted in one transaction: subtask rows, dependencies, and the parent check. The parent is marked routed in that same transaction. A later tick reads those rows. Routing does not run again, including after the worker is interrupted once the rows exist.
 

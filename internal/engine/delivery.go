@@ -1,7 +1,6 @@
 package engine
 
 import (
-	"encoding/json"
 	"log"
 	"strings"
 
@@ -87,7 +86,7 @@ func dispatchDue(st *store.Store, repo string) (bool, error) {
 		return false, err
 	}
 	sch := due[0]
-	id, err := createParent(st, repo, sch.TargetBranch, sch.Prompt)
+	id, err := Submit(repo, sch.TargetBranch, sch.Prompt, "", sch.Mode)
 	if err != nil {
 		return false, err
 	}
@@ -96,37 +95,4 @@ func dispatchDue(st *store.Store, repo string) (bool, error) {
 	}
 	log.Printf("schedule %s started %s on %s", sch.ID, id, sch.TargetBranch)
 	return true, nil
-}
-
-func createParent(st *store.Store, repo, branch, prompt string) (string, error) {
-	if err := gitx.BranchExists(repo, branch); err != nil {
-		return "", err
-	}
-	cfg, err := config.Load(repo)
-	if err != nil {
-		return "", err
-	}
-	base, err := gitx.RevParse(repo, "refs/heads/"+branch)
-	if err != nil {
-		return "", err
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return "", err
-	}
-	id := store.NewID()
-	err = st.InsertParent(store.Parent{
-		ID:             id,
-		Prompt:         prompt,
-		Mode:           "vibing",
-		TargetBranch:   branch,
-		Status:         "queued",
-		Profile:        cfg.Profile.Name,
-		BaseCommit:     base,
-		ConfigSnapshot: string(raw),
-	})
-	if err != nil {
-		return "", err
-	}
-	return id, nil
 }

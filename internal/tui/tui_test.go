@@ -287,3 +287,75 @@ func TestListViewportKeepsActionTargetVisible(t *testing.T) {
 		}
 	}
 }
+
+func TestReviseAndApprovePlanFromDetail(t *testing.T) {
+	repo := initRepo(t)
+	m := tui.New(repo)
+	submit(&m, "/mode vibes")
+	submit(&m, "add note")
+	work(t, repo)
+	m = tui.New(repo)
+	press(&m, tea.KeyTab)
+	press(&m, tea.KeyEnter)
+	if !strings.Contains(m.View(), "a approve plan") {
+		t.Fatal(m.View())
+	}
+	typeText(&m, "e")
+	submit(&m, "also include examples")
+	work(t, repo)
+	m = tui.New(repo)
+	press(&m, tea.KeyTab)
+	press(&m, tea.KeyEnter)
+	if !strings.Contains(m.View(), "also include examples") {
+		t.Fatal(m.View())
+	}
+	typeText(&m, "a")
+	work(t, repo)
+	task := state(t, repo).Tasks[0]
+	if task.Status != "merge_pending" || task.MergeRequested {
+		t.Fatalf("unexpected state: %+v", task.Parent)
+	}
+	if v := git(t, repo, "show", task.CandidateCommit+":.vibeq-change.md"); !strings.Contains(v, "also include examples") {
+		t.Fatal(v)
+	}
+}
+
+func TestDetachAndRetryFromDetail(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "switch", "main")
+	m := tui.New(repo)
+	submit(&m, "a change")
+	work(t, repo)
+	press(&m, tea.KeyTab)
+	typeText(&m, "g")
+	typeText(&m, "m")
+	work(t, repo)
+	typeText(&m, "g")
+	press(&m, tea.KeyEnter)
+	if !strings.Contains(m.View(), "d detach and retry") {
+		t.Fatal(m.View())
+	}
+	typeText(&m, "d")
+	typeText(&m, "n")
+	if git(t, repo, "branch", "--show-current") != "main" {
+		t.Fatal("cancel detached HEAD")
+	}
+	typeText(&m, "d")
+	path := filepath.Join(repo, "local.txt")
+	if err := os.WriteFile(path, []byte("local edits"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	typeText(&m, "y")
+	if git(t, repo, "branch", "--show-current") != "main" || !state(t, repo).Tasks[0].NeedsInput {
+		t.Fatal("dirty checkout detached or retried")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	typeText(&m, "d")
+	typeText(&m, "y")
+	work(t, repo)
+	if git(t, repo, "branch", "--show-current") != "" || state(t, repo).Tasks[0].Status != "complete" {
+		t.Fatal("confirmed checkout did not land")
+	}
+}

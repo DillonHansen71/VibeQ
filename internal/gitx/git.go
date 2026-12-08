@@ -376,3 +376,20 @@ func run(cmd *exec.Cmd) (string, error) {
 	}
 	return s, nil
 }
+
+// DetachCleanTarget releases the indicated branch at its current tip after
+// checking the worktree still matches the user's confirmation.
+func DetachCleanTarget(repo, branch, path string) error {
+	checkouts, err := BranchCheckouts(repo, branch)
+	if err != nil {
+		return err
+	}
+	if len(checkouts) != 1 || checkouts[0].Path != path {
+		return fmt.Errorf("checkout changed; inspect the worktree before retrying")
+	}
+	if checkouts[0].Porcelain != "" {
+		return fmt.Errorf("cannot detach: save local changes and switch the worktree manually")
+	}
+	_, err = run(gitBare(path, "switch", "--detach"))
+	return err
+}
