@@ -145,6 +145,9 @@ func proposePlan(ctx context.Context, repo string, st *store.Store, task store.P
 		return err
 	}
 	proposal, err := planWithHarness(ctx, st, repo, task, cfg, task.BaseCommit, plan.String()+"\n"+previous, tasklog.Open(repo, task.ID, "Planning"))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return block(st, task.ID, "planning", "planning", "Could not generate a plan", err.Error())
 	}

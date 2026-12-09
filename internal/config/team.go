@@ -34,6 +34,8 @@ func NeedsSetup(repo string) bool {
 		return false
 	}
 	delete(fields, "prompts")
+	delete(fields, "parallel_tasks")
+	delete(fields, "auto_merge")
 	return len(fields) == 0
 }
 

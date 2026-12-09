@@ -266,6 +266,9 @@ func runParentRework(ctx context.Context, st *store.Store, repo string, task sto
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(envFor(task, task.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, "Repair"), cfg.Team.Worker(task.Profile, true), false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)

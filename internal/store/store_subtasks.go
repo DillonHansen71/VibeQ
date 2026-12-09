@@ -211,23 +211,6 @@ func (s *Store) OpenCorrective(parentID, corrects string) (Subtask, bool, error)
 	return sub, true, nil
 }
 
-func (s *Store) NextSubtaskMerge() (Subtask, bool, error) {
-	if err := s.releaseHeldSubtasks(); err != nil {
-		return Subtask{}, false, err
-	}
-	row := s.db.QueryRow(`SELECT ` + subtaskCols + ` FROM subtasks
-		WHERE status = 'merge_pending' AND merge_requested = 1 AND needs_input = 0 AND held = 0
-		ORDER BY updated_at LIMIT 1`)
-	sub, err := scanSubtask(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Subtask{}, false, nil
-	}
-	if err != nil {
-		return Subtask{}, false, err
-	}
-	return sub, true, nil
-}
-
 func (s *Store) SetSubtaskStatus(id, status string) error {
 	_, err := s.db.Exec(`UPDATE subtasks SET status = ?, merge_requested = CASE WHEN ? = 'merge_pending' THEN merge_requested ELSE 0 END, updated_at = ? WHERE id = ?`,
 		status, status, Now(), id)

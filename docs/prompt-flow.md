@@ -17,6 +17,8 @@ Submission checks that the branch exists and reads `refs/heads/<branch>`. The wo
 
 The CLI prints the task id. The TUI flashes `queued <id>`. The parent is childless at this moment. Routing, which may add subtasks, happens on the worker.
 
+The worker runs up to two independent prompts concurrently by default. Open `/parallel` to change the project's work limit while the worker runs. Lowering it allows existing work to finish before admitting more. A parent and its subtasks share one slot, and a task waiting for a person or a merge frees its work slot. A separate slot handles one merge at a time for the entire project.
+
 Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes and Vibing routers receive recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. All planners receive recent branch history and operate in a private checkout. An accepted plan reaches work through `VIBEQ_PLAN` and `VIBEQ_PROMPT`. Vibing accepts the plan automatically and saves a checklist. Vibe Maxing also accepts its plan automatically, requests the merge itself, and records verification as skipped on the candidate and landing, including the final parent check.
 
 A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. After completion the worker waits for a later due time.
@@ -82,7 +84,7 @@ A dependency is satisfied when the earlier subtask has status `complete`, which 
 
 For each child, the worker runs the selected profile's work command, falling back to `commands.work`. Review uses `commands.review`. The child enters `merge_pending` when review and acceptance pass for its current candidate. While a dependency or approval is pending, the worker can pick another parent with runnable work.
 
-**Manual merge approval.** Validated children land automatically by default. For Vibes or Vibing tasks submitted with `auto_merge: false`, approve one deliverable at a time. In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
+**Manual merge approval.** Validated children land automatically by default. For Vibes or Vibing tasks submitted after choosing `/merge manual`, approve one deliverable at a time. In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
 
 ### Which checks run?
 
@@ -116,7 +118,7 @@ Source: [`diagrams/landing.d2`](diagrams/landing.d2).
 
 The chart is the parent merge. A subtask merge uses the same checkout check, cherry-pick, conflict policy, acceptance command, and compare-and-swap. The upstream fast-forward runs on the parent merge only.
 
-The queue is one lock per target branch, held from preparation through the ref update, acceptance included. A rebuild loops in that same pass. After six attempts the task needs input with the summary `target branch kept moving`.
+The worker picks one eligible parent or child merge at a time across all target branches. It also records a lock on the target branch from preparation through the ref update, including acceptance. This lets a restarted worker recover an unfinished delivery. A rebuild loops in that same pass. After six attempts the task needs input with the summary `target branch kept moving`.
 
 **Upstream.** When the task snapshot has `remote.upstream`, a non-empty `remote.url`, and `remote.base`, the worker fetches `refs/heads/<base>` into `refs/remotes/vibeq/<base>`. If the remote commit is a strict descendant of the local tip, the worker checks whether the target is checked out before attempting the fast-forward with compare-and-swap. Equal tips and diverged histories leave the branch where it is. If that fast-forward changes the tip out from under an open merge attempt, the attempt is marked for rebuild and a new landing is prepared on the new tip.
 

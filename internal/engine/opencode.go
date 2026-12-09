@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -32,7 +31,7 @@ func runStructured(ctx context.Context, dir string, argv, env []string, prompt s
 	default:
 		return "", fmt.Errorf("unsupported stream format for %s", harness)
 	}
-	cmd := exec.CommandContext(ctx, argv[0], args...)
+	cmd := harnessCommand(ctx, argv[0], args...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	cmd.Stdin = strings.NewReader(prompt)
@@ -140,7 +139,7 @@ func (m *openCodeAttribution) resolve(ctx context.Context, dir, exe string, usag
 	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, exe, "export", m.session)
+	cmd := harnessCommand(ctx, exe, "export", m.session)
 	cmd.Dir = dir
 	var session struct {
 		Messages []struct {

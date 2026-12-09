@@ -9,7 +9,6 @@ import (
 	"io"
 	"log"
 	"os"
-	"os/exec"
 	"strings"
 	"time"
 
@@ -140,115 +139,7 @@ func loop(ctx context.Context, repo string, forever bool, stopWhenIdle func() bo
 	if err := reconcile(st, top); err != nil {
 		return err
 	}
-	for {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		did, err := tick(ctx, st, top)
-		if err != nil {
-			return err
-		}
-		if did {
-			continue
-		}
-		if !forever || (stopWhenIdle != nil && stopWhenIdle()) {
-			return nil
-		}
-		timer := time.NewTimer(300 * time.Millisecond)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
-	}
-}
-
-func tick(ctx context.Context, st *store.Store, repo string) (bool, error) {
-	if in, ok, err := st.NextRepair(); err != nil {
-		return false, err
-	} else if ok {
-		return true, processRepair(ctx, st, repo, in)
-	}
-	if err := resumeCheckoutMerges(st, repo); err != nil {
-		return false, err
-	}
-	dispatched, err := dispatchDue(st, repo)
-	if err != nil {
-		return false, err
-	}
-	if dispatched {
-		return true, nil
-	}
-	task, ok, err := st.NextActionable()
-	if err != nil {
-		return false, err
-	}
-	if ok {
-		err := advancePipeline(ctx, st, repo, task)
-		if errors.Is(err, errIdle) {
-			// A parent can be running while its children wait on a merge.
-		} else if errors.Is(err, errBlocked) {
-			return true, nil
-		} else if errors.Is(err, ErrFaultInjected) {
-			return false, err
-		} else if err != nil {
-			_ = block(st, task.ID, "work", "work", err.Error(), "")
-			log.Printf("task %s: %v", task.ID, err)
-			return true, nil
-		} else {
-			return true, nil
-		}
-	}
-	task, ok, err = st.NextMerge()
-	if err != nil {
-		return false, err
-	}
-	if ok {
-		err = advanceMerge(ctx, st, repo, task)
-		if errors.Is(err, errQueueBusy) {
-			return false, nil
-		}
-		if errors.Is(err, ErrFaultInjected) || errors.Is(err, errBlocked) {
-			if errors.Is(err, ErrFaultInjected) {
-				return false, err
-			}
-			return true, nil
-		}
-		if err != nil {
-			_ = block(st, task.ID, "merge", "merge", err.Error(), "")
-			log.Printf("merge %s: %v", task.ID, err)
-			return true, nil
-		}
-		return true, nil
-	}
-	sub, ok, err := st.NextSubtaskMerge()
-	if err != nil {
-		return false, err
-	}
-	if !ok {
-		return false, nil
-	}
-	parent, err := st.GetParent(sub.ParentID)
-	if err != nil {
-		return false, err
-	}
-	err = advanceSubtaskMerge(ctx, st, repo, parent, sub)
-	if errors.Is(err, errQueueBusy) {
-		return false, nil
-	}
-	if errors.Is(err, ErrFaultInjected) {
-		return false, err
-	}
-	if errors.Is(err, errBlocked) {
-		return true, nil
-	}
-	if err != nil {
-		_ = blockSub(st, sub, "merge", "merge", err.Error(), "")
-		log.Printf("merge %s: %v", sub.ID, err)
-		return true, nil
-	}
-	return true, nil
+	return runQueue(ctx, st, top, forever, stopWhenIdle)
 }
 
 func reconcile(st *store.Store, repo string) error {
@@ -507,6 +398,9 @@ func runWork(ctx context.Context, st *store.Store, repo string, task store.Paren
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(envFor(task, head), task.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, "Work"), cfg.Team.Worker(task.Profile, false), false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", "", trim(out+"\n"+err.Error()), "", tokens)
 		return retryOrBlock(st, task.ID, "work", "work", "work command failed", trim(out+"\n"+err.Error()))
@@ -558,6 +452,9 @@ func runReview(ctx context.Context, st *store.Store, repo string, task store.Par
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(envFor(task, task.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, "Review"), cfg.Team.For("review"), true)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, trim(out+"\n"+err.Error()), hash, tokens)
 		return validationFailed(st, task, "", "model_review", "model review failed", trim(out+"\n"+err.Error()))
@@ -604,6 +501,9 @@ func runAcceptance(ctx context.Context, st *store.Store, repo string, task store
 		return err
 	}
 	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, phaseEnv(envFor(task, commit), cfg, "validation"), tasklog.Open(repo, task.ID, phase))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
@@ -666,7 +566,7 @@ func runCommand(ctx context.Context, dir string, argv, env []string, stream *tas
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
-	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
+	cmd := harnessCommand(cctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	var capture bytes.Buffer

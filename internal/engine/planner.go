@@ -94,7 +94,7 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 			return "", fmt.Errorf("configure commands.plan or select an installed planning harness in phases.planning.harness")
 		}
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...)
+	cmd := harnessCommand(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), phaseEnv(envFor(task, commit), cfg, "plan")...), "VIBEQ_TASK_CONTEXT="+history, "VIBEQ_PLAN_REQUEST="+instruction)
 	cmd.Stdin = strings.NewReader(instruction)

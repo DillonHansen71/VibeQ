@@ -262,27 +262,13 @@ func (s *Store) ListParents() ([]Parent, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) NextActionable() (Parent, bool, error) {
-	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents p
-		WHERE p.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM input_requests i WHERE i.parent_id = p.id AND i.subtask_id IS NULL AND i.status = 'open') AND (
+func (s *Store) NextActionable(busy []string) (Parent, bool, error) {
+	row := s.db.QueryRow(`SELECT `+parentCols+` FROM parents p
+		WHERE p.id NOT IN (SELECT value FROM json_each(?)) AND p.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM input_requests i WHERE i.parent_id = p.id AND i.subtask_id IS NULL AND i.status = 'open') AND (
 			(p.needs_input = 0 AND NOT EXISTS (SELECT 1 FROM subtasks WHERE parent_id = p.id))
-			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.parent_id = p.id AND ` + runnableSubtask + `)
+			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.parent_id = p.id AND `+runnableSubtask+`)
 		)
-		ORDER BY created_at LIMIT 1`)
-	p, err := scanParent(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return Parent{}, false, nil
-	}
-	if err != nil {
-		return Parent{}, false, err
-	}
-	return p, true, nil
-}
-
-func (s *Store) NextMerge() (Parent, bool, error) {
-	row := s.db.QueryRow(`SELECT ` + parentCols + ` FROM parents
-		WHERE status = 'merge_pending' AND merge_requested = 1 AND needs_input = 0
-		ORDER BY updated_at LIMIT 1`)
+		ORDER BY created_at, id LIMIT 1`, busyParents(busy))
 	p, err := scanParent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Parent{}, false, nil

@@ -576,3 +576,35 @@ func TestAddLocalHarnessAndViewItsProjectUsage(t *testing.T) {
 		t.Fatal(m.View())
 	}
 }
+
+func TestQueueSettingsPickers(t *testing.T) {
+	repo := initRepo(t)
+	m := tui.New(repo)
+	typeText(&m, "/par")
+	press(&m, tea.KeyTab)
+	if !strings.Contains(m.View(), "> 2 (current)") {
+		t.Fatalf("default parallel limit missing from picker:\n%s", m.View())
+	}
+	typeText(&m, "5")
+	press(&m, tea.KeyEnter)
+	submit(&m, "/merge auto")
+	reopened := tui.New(repo)
+	submit(&reopened, "/parallel")
+	if !strings.Contains(reopened.View(), "> 5 (current)") {
+		t.Fatalf("custom work limit missing after reopening:\n%s", reopened.View())
+	}
+	press(&reopened, tea.KeyEsc)
+	submit(&reopened, "/merge")
+	if !strings.Contains(reopened.View(), "> auto (current)") {
+		t.Fatalf("merge approval missing from picker:\n%s", reopened.View())
+	}
+	press(&reopened, tea.KeyDown)
+	press(&reopened, tea.KeyEnter)
+	settings, err := config.ReadQueue(repo)
+	if err != nil || settings.ParallelTasks != 5 || settings.AutoMerge {
+		t.Fatalf("saved settings %+v, error %v", settings, err)
+	}
+	if len(state(t, repo).Tasks) != 0 {
+		t.Fatal("changing queue settings submitted a task")
+	}
+}

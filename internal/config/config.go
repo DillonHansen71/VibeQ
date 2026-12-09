@@ -14,18 +14,18 @@ import (
 
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
-	Harnesses      []string          `json:"harnesses,omitempty"`
-	Prompts        map[string]string `json:"prompts,omitempty"`
-	Team           Team              `json:"team,omitempty"`
-	AutoMerge      bool              `json:"auto_merge"`
-	Profile        Profile           `json:"profile"`
-	Profiles       []Profile         `json:"profiles,omitempty"`
-	Phases         map[string]Phase  `json:"phases"`
-	Commands       Commands          `json:"commands"`
-	Discovered     []string          `json:"discovered_harnesses,omitempty"`
-	RetryLimit     int               `json:"retry_limit"`
-	ConflictPolicy string            `json:"conflict_policy"`
-	Remote         Remote            `json:"remote,omitempty"`
+	Harnesses []string          `json:"harnesses,omitempty"`
+	Prompts   map[string]string `json:"prompts,omitempty"`
+	Team      Team              `json:"team,omitempty"`
+	QueueSettings
+	Profile        Profile          `json:"profile"`
+	Profiles       []Profile        `json:"profiles,omitempty"`
+	Phases         map[string]Phase `json:"phases"`
+	Commands       Commands         `json:"commands"`
+	Discovered     []string         `json:"discovered_harnesses,omitempty"`
+	RetryLimit     int              `json:"retry_limit"`
+	ConflictPolicy string           `json:"conflict_policy"`
+	Remote         Remote           `json:"remote,omitempty"`
 }
 
 // Remote is opt-in delivery. An empty URL leaves every remote action off.
@@ -61,7 +61,7 @@ type Commands struct {
 
 func Default() Config {
 	return Config{
-		AutoMerge: true,
+		QueueSettings: DefaultQueue(),
 		Profile: Profile{
 			Name:        "default",
 			Description: "General changes",
@@ -114,6 +114,9 @@ func Load(repo string) (Config, error) {
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if cfg.ParallelTasks < 1 {
+		return Config{}, fmt.Errorf("parallel_tasks must be at least 1")
 	}
 	if cfg.RetryLimit < 0 {
 		cfg.RetryLimit = 0

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 
 	"vibeq/internal/paths"
 )
@@ -197,6 +198,10 @@ func statusPorcelain(worktree string) (string, bool, error) {
 	return out, out != "", nil
 }
 
+// Pruning examines the shared Git worktree registry. Keep it away from
+// VibeQ worktrees that another goroutine is still adding or removing.
+var worktreeRegistry sync.Mutex
+
 // EnsureDetached creates or resets a vibeQ worktree at commit.
 // Checkout and clean run only inside .vibeq/worktrees. Always detach first
 // because a previous work command may have switched to a named branch.
@@ -214,6 +219,8 @@ func EnsureDetached(repo, worktree, commit string) error {
 		_, err = run(git(worktree, "clean", "-fd"))
 		return err
 	}
+	worktreeRegistry.Lock()
+	defer worktreeRegistry.Unlock()
 	_, _ = run(git(repo, "worktree", "remove", "--force", worktree))
 	_ = os.RemoveAll(worktree)
 	_, _ = run(git(repo, "worktree", "prune"))
@@ -422,6 +429,8 @@ func RemoveWorktree(repo, worktree string) error {
 	if err := assertOurs(repo, worktree); err != nil {
 		return err
 	}
+	worktreeRegistry.Lock()
+	defer worktreeRegistry.Unlock()
 	_, err := run(git(repo, "worktree", "remove", "--force", worktree))
 	if err != nil {
 		if rmErr := os.RemoveAll(worktree); rmErr != nil {

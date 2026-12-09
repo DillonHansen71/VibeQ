@@ -1,6 +1,8 @@
 package tui
 
 import (
+	"slices"
+	"strconv"
 	"strings"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -16,6 +18,8 @@ var commands = []suggestion{
 	{"/mode", "Choose a submission mode"},
 	{"/motion", "Turn activity animation on or off"},
 	{"/branch", "Choose a target branch"},
+	{"/parallel", "Set how many tasks work at once"},
+	{"/merge", "Choose merge approval for new tasks"},
 	{"/setup", "Choose assistants for this project"},
 	{"/prompts", "Edit instructions for each phase"},
 	{"/tokens", "See project tokens by model"},
@@ -58,6 +62,28 @@ func (m Model) slashMenu() *slashMenu {
 			if mode, err := config.ParseMode(query); err == nil {
 				query = config.ModeLabel(mode)
 			}
+		case "/parallel":
+			menu.current = strconv.Itoa(m.queue.ParallelTasks)
+			limits := []int{1, 2, 3, 4, 8}
+			for _, candidate := range []string{menu.current, query} {
+				if n, err := strconv.Atoi(candidate); err == nil && n > 0 && !slices.Contains(limits, n) {
+					limits = append(limits, n)
+				}
+			}
+			slices.Sort(limits)
+			for _, n := range limits {
+				label := "tasks at once"
+				if n == 1 {
+					label = "task at a time"
+				}
+				options = append(options, suggestion{strconv.Itoa(n), label})
+			}
+		case "/merge":
+			menu.current = "manual"
+			if m.queue.AutoMerge {
+				menu.current = "auto"
+			}
+			options = []suggestion{{"auto", "Land each validated task when ready"}, {"manual", "Press m to approve a ready task"}}
 		case "/prompts":
 			options = promptPhases
 			query = strings.ToLower(query)
@@ -117,7 +143,7 @@ func (m *Model) handleSuggestion(menu *slashMenu, key tea.KeyMsg) bool {
 		m.slashChoice = ""
 		if menu.command == "" {
 			switch value {
-			case "/mode", "/branch", "/prompts":
+			case "/mode", "/branch", "/prompts", "/parallel", "/merge":
 				value += " "
 			case "/check":
 				// Enter on the complete command retains its clear-override action.

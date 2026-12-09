@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +32,7 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
+	queue                    config.QueueSettings
 	frame                    int
 	motion                   bool
 	setup                    *setupEditor
@@ -481,6 +483,30 @@ func (m *Model) applySlash(text string) {
 		arg = strings.TrimSpace(fields[1])
 	}
 	switch fields[0] {
+	case "/parallel":
+		n, err := strconv.Atoi(arg)
+		if err != nil || n < 1 {
+			m.flash = "Choose a positive number of tasks"
+			return
+		}
+		if err := config.SaveParallel(m.repo, n); err != nil {
+			m.flash = err.Error()
+			return
+		}
+		m.queue.ParallelTasks = n
+		m.flash = fmt.Sprintf("Parallel task limit set to %d · merges run one at a time", n)
+	case "/merge":
+		if arg != "auto" && arg != "manual" {
+			m.flash = "Choose auto or manual merge approval"
+			return
+		}
+		auto := arg == "auto"
+		if err := config.SaveAutoMerge(m.repo, auto); err != nil {
+			m.flash = err.Error()
+			return
+		}
+		m.queue.AutoMerge = auto
+		m.flash = "Merge approval for new Vibes and Vibing tasks: " + arg
 	case "/motion":
 		m.motion = !m.motion
 		m.frame = 0
@@ -630,6 +656,9 @@ func (m *Model) move(d int) {
 }
 
 func (m *Model) reload() {
+	if settings, err := config.ReadQueue(m.repo); err == nil {
+		m.queue = settings
+	}
 	prev := ""
 	if m.cursor >= 0 && m.cursor < len(m.order) {
 		prev = m.order[m.cursor]
@@ -952,6 +981,8 @@ func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
 		" o                 expand live output in task details",
+		" /parallel         choose how many tasks can work at once",
+		" /merge            choose automatic or manual merge approval",
 		" /prompts          customize instructions for a phase",
 		" /tokens           see all project token totals by model",
 		" /motion           turn the activity animation on or off",

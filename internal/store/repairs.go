@@ -33,9 +33,9 @@ func (s *Store) QueueRepair(parent, child, phase, summary, evidence string) erro
 	return tx.Commit()
 }
 
-func (s *Store) NextRepair() (InputRequest, bool, error) {
+func (s *Store) NextRepair(busy []string) (InputRequest, bool, error) {
 	in, err := scanInput(s.db.QueryRow(`SELECT id,parent_id,IFNULL(subtask_id,''),phase,blocked_transition,summary,IFNULL(evidence,''),status,IFNULL(response,''),created_at,IFNULL(resolved_at,'')
-		FROM input_requests WHERE blocked_transition='rework_plan' AND status IN ('planning','approved') ORDER BY created_at LIMIT 1`))
+		FROM input_requests WHERE parent_id NOT IN (SELECT value FROM json_each(?)) AND blocked_transition='rework_plan' AND status IN ('planning','approved') ORDER BY created_at LIMIT 1`, busyParents(busy)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return in, false, nil
 	}

@@ -16,7 +16,7 @@ You can also choose separate assistants for planning, reviewing, and fixing a ch
 | --- | --- | --- | --- |
 | **Vibes** — most careful | The harness proposes a plan using the codebase and recent task history. Read it, discuss changes, and approve it before work starts. | The worker shows what failed and proposes a repair. You can discuss it or approve it before the worker edits the candidate. The worker validates the result again. | Automatic after checks pass by default. |
 | **Vibing** — default | The harness plans and starts work automatically. | The worker tries up to `retry_limit` automatic repairs per affected task or child (default **1**). If validation still fails, you get the failure and a rework plan to discuss or approve. Set the limit to **0** for immediate input. | Automatic after checks pass by default. |
-| **Vibe Maxing** — most reckless | The worker accepts the plan and starts immediately. | Model review and acceptance checks are skipped, including checks on the landing commit. A broken change can land. | Automatic, even when `auto_merge` is false. |
+| **Vibe Maxing** — most reckless | The worker accepts the plan and starts immediately. | Model review and acceptance checks are skipped, including checks on the landing commit. A broken change can land. | Automatic, even with manual merge approval selected. |
 
 Open `/mode` in the TUI, or pass `--mode vibes`, `--mode vibing`, or `--mode vibe-maxing` to `submit`. The older `vibe-max` spelling also works. All three modes preserve local edits and respect Git delivery blockers.
 
@@ -53,6 +53,10 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 2. **Submit a prompt.** To set a one-time acceptance check, enter `/check test -s .vibeq-change.md`, then type your prompt and press Enter. A successful enqueue clears the prompt and check. A failed enqueue keeps both so you can retry. Enter `/check` alone to clear the override.
 3. **Open a task.** Press Tab to focus the list, then Enter to see the task name, status, and changed files. Press `a` to accept a pending plan or `e` to discuss changes. Enter sends your feedback and the worker returns a revised proposal. Press `l` for phase and commit details, or `f` to submit a follow-up on the same branch in the same mode. When manual merging is enabled for Vibes or Vibing, use `m` on a ready task or selected child.
 4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. A merge conflict pauses automatic delivery for review. The worker waits while the target checkout has local changes or an active Git operation. It resumes when the checkout becomes available. Work and verification run in private worktrees. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
+
+**Work on several prompts at once.** VibeQ starts up to **two tasks at once** by default. Each works in its own checkout. Extra tasks wait for a free slot, and a task waiting for your input frees its slot. Open `/parallel` to pick a limit, or enter a number such as `/parallel 4`. The change applies to this project immediately. Lowering the limit lets active tasks finish.
+
+**Choose when to merge.** VibeQ merges one ready change at a time across the project while other tasks keep working. Open `/merge` and choose **auto** to merge after checks pass, or **manual** to approve each ready change with **m**. This choice applies to new Vibes and Vibing tasks. Vibe Maxing always requests its merge automatically.
 
 **See project usage.** The main screen shows reported tokens across all tasks and branches, grouped by model. Open `/tokens` for the full breakdown. Older or custom tasks appear when they reported usage. Counts with no recorded model appear under **Unknown model**.
 

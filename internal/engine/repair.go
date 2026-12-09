@@ -61,6 +61,9 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 		}
 		request := fmt.Sprintf("Deliverable: %s\nValidation failed during %s: %s\n%s\n%s\nPropose a short rework plan and how to verify it.", prompt, in.Phase, in.Summary, in.Evidence, in.Response)
 		plan, err := planWithHarness(ctx, st, repo, task, cfg, commit, "Accepted implementation plan:\n"+original+"\n"+withInstructions(request, cfg.Prompts["rework"]), tasklog.Open(repo, task.ID, repairLabel+"Repair plan"))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return st.RepairError(in, "Repair planner failed: "+err.Error())
 		}

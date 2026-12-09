@@ -276,6 +276,9 @@ func runSubtaskWork(ctx context.Context, st *store.Store, repo string, task stor
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(subEnv(task, sub, head), sub.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, sub.Key+" · Work"), cfg.Team.Worker(sub.Profile, false), false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
@@ -328,6 +331,9 @@ func runSubtaskReview(ctx context.Context, st *store.Store, repo string, task st
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, sub.Key+" · Review"), cfg.Team.For("review"), true)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, evidence, hash, tokens)
@@ -375,6 +381,9 @@ func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, tas
 		return err
 	}
 	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, phaseEnv(subEnv(task, sub, commit), cfg, "validation"), tasklog.Open(repo, task.ID, sub.Key+" · "+phase))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
@@ -412,6 +421,9 @@ func runSubtaskRework(ctx context.Context, st *store.Store, repo string, task st
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, base), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Repair"), cfg.Team.Worker(sub.Profile, true), false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
@@ -488,6 +500,9 @@ func runParentCriterion(ctx context.Context, st *store.Store, repo string, task 
 		return err
 	}
 	out, tokens, err := execCmd(ctx, wt, []string{"sh", "-c", command}, env, tasklog.Open(repo, task.ID, sub.Key+" · "+phase))
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err == nil {
 		return st.FinishPhase(phaseID, "passed", landing, "passed "+landing+"\n"+trim(out), hash, tokens)
 	}
@@ -583,6 +598,9 @@ func runSubtaskConflictRework(ctx context.Context, st *store.Store, repo string,
 		return err
 	}
 	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Conflict repair"), cfg.Team.Worker(sub.Profile, true), false)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)

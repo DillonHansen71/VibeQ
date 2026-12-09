@@ -7,7 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os/exec"
 	"strings"
 
 	"vibeq/internal/config"
@@ -18,7 +17,7 @@ import (
 func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant, output io.Writer, usage map[string]int64) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, assignment.Assistant, "app-server")
+	cmd := harnessCommand(ctx, assignment.Assistant, "app-server")
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

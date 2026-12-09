@@ -4,6 +4,8 @@
 
 ### Added
 
+- VibeQ now works on two prompts at once by default and merges one ready change at a time across the project. Use `/parallel` to change the work limit while tasks run, and `/merge` to choose automatic or manual merge approval for new Vibes and Vibing tasks.
+
 - The main screen shows project token usage by model. Open `/tokens` for the full list and `/prompts` to customize planning, work, validation, and rework instructions for new tasks.
 
 - The README and TUI share a synthesizer-inspired VibeQ logo. The terminal uses a compact mark on small screens, distinct task status symbols, and an activity meter you can toggle with `/motion`.
@@ -17,7 +19,7 @@
 
 ### Fixed
 
-- Landing preserves the full reviewed change when a harness creates multiple commits. Validated Vibes and Vibing tasks now merge automatically, including into a single clean target checkout. The worker keeps that branch attached, preserves branches checked out by a harness in private worktrees, and resumes after local edits or a Git operation clear. Set `auto_merge` to `false` to retain manual approval for new tasks.
+- Landing preserves the full reviewed change when a harness creates multiple commits. Validated Vibes and Vibing tasks now merge automatically, including into a single clean target checkout. The worker keeps that branch attached, preserves branches checked out by a harness in private worktrees, and resumes after local edits or a Git operation clear. Choose `/merge manual` to retain manual approval for new tasks.
 - A submitted acceptance check runs on the combined result before the last required child lands. Retrying a blocked parent resumes its affected children.
 - When a candidate fails verification and retries remain, a configured rework command can repair it. VibeQ verifies the repaired commit before offering to merge.
 - Tasks waiting for child approval allow unrelated queued work to proceed.
