@@ -1,0 +1,36 @@
+{
+  "profile": {
+    "name": "general",
+    "description": "General implementation",
+    "harness": "codex",
+    "model": "YOUR_CODEX_MODEL",
+    "effort": "medium"
+  },
+  "profiles": [
+    {
+      "name": "frontend",
+      "description": "Frontend components, styling, and accessibility",
+      "harness": "claude",
+      "model": "sonnet",
+      "effort": "high",
+      "work": [
+        "sh", "-c",
+        "printf '%s\\n' \"$VIBEQ_PROMPT\" | claude -p --permission-mode acceptEdits --model sonnet --effort high"
+      ]
+    }
+  ],
+  "commands": {
+    "route": ["python3", "scripts/vibeq/route.py"],
+    "plan": ["claude", "-p", "--permission-mode", "plan", "--model", "opus", "--effort", "high"],
+    "work": [
+      "sh", "-c",
+      "printf '%s\\n' \"$VIBEQ_PROMPT\" | codex exec --sandbox workspace-write --model YOUR_CODEX_MODEL -c 'model_reasoning_effort=\"medium\"' -"
+    ],
+    "review": ["sh", "scripts/vibeq/review.sh"],
+    "acceptance": ["sh", "-c", "git diff --check \"$VIBEQ_BASE\" \"$VIBEQ_COMMIT\""],
+    "rework": [
+      "sh", "-c",
+      "printf '%s\\n' \"$VIBEQ_PROMPT\" | claude -p --permission-mode acceptEdits --model sonnet --effort medium"
+    ]
+  }
+}

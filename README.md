@@ -108,6 +108,8 @@ A schedule keeps one active parent while that parent is queued, running, or awai
 
 ## Configure the worker
 
+To send frontend work to Claude and general work to Codex, configure a router and give the frontend profile its own work command. The setup guide includes a complete configuration, a router, a review script, and the settings that control model and effort for each phase. [Set up work profiles and phase commands](docs/work-profiles.md)
+
 Commands are argument arrays. Use `["sh", "-c", "..."]` for shell expressions. Settings are snapshotted when each task is submitted, so editing the file affects future tasks. This example keeps the demo work command and gives new tasks a file check by default.
 
 ```json
