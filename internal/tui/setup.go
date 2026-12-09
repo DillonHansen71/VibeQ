@@ -1,13 +1,10 @@
 package tui
 
 import (
-	"context"
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
@@ -30,18 +27,21 @@ const (
 	modelPage
 	customModelPage
 	effortPage
+	customHarnessPage
+	customEffortPage
 )
 
 type setupEditor struct {
-	team             config.Team
-	available        []string
-	codexModels      []string
-	catalogRequested bool
-	page             setupPage
-	role, cursor     int
-	draft            config.Assistant
-	custom           textinput.Model
-	message          string
+	team         config.Team
+	available    []string
+	additions    []string
+	catalogs     map[string]config.ModelCatalog
+	loading      map[string]bool
+	page         setupPage
+	role, cursor int
+	draft        config.Assistant
+	custom       textinput.Model
+	message      string
 }
 
 func (m *Model) OpenSetup() {
@@ -53,14 +53,20 @@ func (m *Model) OpenSetup() {
 	team := cfg.Team
 	if team == nil {
 		name := "codex"
-		if !slices.Contains(cfg.Discovered, name) && slices.Contains(cfg.Discovered, "claude") {
-			name = "claude"
+		if len(cfg.Discovered) > 0 {
+			name = cfg.Discovered[0]
 		}
 		team = config.Team{"general": {Assistant: name}}
 	}
-	m.setup = &setupEditor{team: team, available: cfg.Discovered}
-	if !slices.Contains(cfg.Discovered, "codex") && !slices.Contains(cfg.Discovered, "claude") {
-		m.setup.message = "Install Claude Code or Codex and sign in to use guided setup."
+	names := slices.Clone(cfg.Discovered)
+	for _, name := range cfg.Harnesses {
+		if !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	m.setup = &setupEditor{team: team, available: names, catalogs: map[string]config.ModelCatalog{}, loading: map[string]bool{}}
+	if len(cfg.Discovered) == 0 {
+		m.setup.message = "Choose a role to add your installed assistant."
 	}
 	m.help = false
 }
@@ -73,11 +79,32 @@ func inherited(role string) string {
 }
 
 func assistantName(name string) string {
-	if name == "claude" {
-		return "Claude"
+	switch name {
+	case "claude":
+		return "Claude Code"
+	case "codex":
+		return "Codex"
+	case "grok":
+		return "Grok"
+	case "opencode":
+		return "OpenCode"
+	default:
+		return name
 	}
-	return "Codex"
 }
+
+func (s *setupEditor) harnesses() []string {
+	names := slices.Clone(s.available)
+	for _, role := range teamRoles {
+		if name := s.team[role.key].Assistant; name != "" && !slices.Contains(names, name) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+const addHarness = "Add an installed assistant…"
+const manualEffort = "Enter an effort level"
 
 func (s *setupEditor) options() []string {
 	switch s.page {
@@ -98,24 +125,34 @@ func (s *setupEditor) options() []string {
 		}
 		return append(rows, "Save settings")
 	case assistantPage:
-		options := []string{"Codex", "Claude"}
+		var options []string
+		for _, name := range s.harnesses() {
+			options = append(options, assistantName(name))
+		}
+		options = append(options, addHarness)
 		if s.role != 0 {
 			options = append(options, inherited(teamRoles[s.role].key))
 		}
 		return options
 	case modelPage:
 		options := []string{"Assistant default"}
-		if s.draft.Assistant == "claude" {
-			options = append(options, "sonnet", "opus", "haiku")
-		} else {
-			options = append(options, s.codexModels...)
-		}
+		catalog := s.catalogs[s.draft.Assistant]
+		options = append(options, catalog.Models...)
 		if s.draft.Model != "" && !slices.Contains(options, s.draft.Model) {
 			options = append(options, s.draft.Model)
 		}
 		return append(options, "Enter a model name")
 	case effortPage:
-		return []string{"Assistant default", "low", "medium", "high"}
+		options := []string{"Assistant default"}
+		levels := s.catalogs[s.draft.Assistant].Efforts[s.draft.Model]
+		options = append(options, levels...)
+		if levels == nil {
+			if s.draft.Effort != "" {
+				options = append(options, s.draft.Effort)
+			}
+			options = append(options, manualEffort)
+		}
+		return options
 	}
 	return nil
 }
@@ -137,15 +174,43 @@ func (m Model) setupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			s.page, s.cursor = rolesPage, s.role
 		case modelPage:
 			s.selectPage(assistantPage, assistantName(s.draft.Assistant))
+		case customHarnessPage:
+			s.selectPage(assistantPage, addHarness)
+		case customEffortPage:
+			s.selectPage(effortPage, manualEffort)
 		case customModelPage, effortPage:
 			s.selectPage(modelPage, s.draft.Model)
 		}
 		return m, nil
 	}
-	if s.page == customModelPage {
+	if s.textPage() {
 		if key == "enter" {
-			s.draft.Model = strings.TrimSpace(s.custom.Value())
-			s.selectPage(effortPage, s.draft.Effort)
+			value := strings.TrimSpace(s.custom.Value())
+			switch s.page {
+			case customHarnessPage:
+				if !config.ValidExecutable(value) {
+					s.message = "Enter an executable name or its full path."
+					return m, nil
+				}
+				if _, err := exec.LookPath(value); err != nil {
+					s.message = "Could not find that executable. Check its name or full path."
+					return m, nil
+				}
+				if !slices.Contains(s.available, value) {
+					s.available = append(s.available, value)
+					s.additions = append(s.additions, value)
+				}
+				return m, m.chooseHarness(value)
+			case customModelPage:
+				if s.draft.Model != value {
+					s.draft.Effort = ""
+				}
+				s.draft.Model = value
+				s.selectPage(effortPage, s.draft.Effort)
+			case customEffortPage:
+				s.draft.Effort = value
+				s.finishRole()
+			}
 			return m, nil
 		}
 		var cmd tea.Cmd
@@ -163,7 +228,7 @@ func (m Model) setupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch s.page {
 		case rolesPage:
 			if s.cursor == len(teamRoles) {
-				if err := config.SaveTeam(m.repo, s.team); err != nil {
+				if err := config.SaveSetup(m.repo, s.team, s.additions); err != nil {
 					s.message = err.Error()
 					return m, nil
 				}
@@ -172,7 +237,8 @@ func (m Model) setupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				var missing []string
 				for _, role := range teamRoles {
 					a, ok := s.team[role.key]
-					if ok && !slices.Contains(s.available, a.Assistant) && !slices.Contains(missing, assistantName(a.Assistant)) {
+					_, lookErr := exec.LookPath(a.Assistant)
+					if ok && lookErr != nil && !slices.Contains(missing, assistantName(a.Assistant)) {
 						missing = append(missing, assistantName(a.Assistant))
 					}
 				}
@@ -190,42 +256,36 @@ func (m Model) setupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 			s.selectPage(assistantPage, start)
 		case assistantPage:
-			if s.cursor == 2 {
+			if selected == inherited(teamRoles[s.role].key) {
 				delete(s.team, teamRoles[s.role].key)
 				s.page, s.cursor = rolesPage, s.role
 				return m, nil
 			}
-			name := strings.ToLower(selected)
-			if s.draft.Assistant != name {
-				s.draft = config.Assistant{Assistant: name}
+			if selected == addHarness {
+				return m, s.startText(customHarnessPage, "", m.width)
 			}
-			s.selectPage(modelPage, s.draft.Model)
-			if name == "codex" && !s.catalogRequested {
-				s.catalogRequested = true
-				return m, s.loadCodexModels
-			}
+			return m, m.chooseHarness(s.harnesses()[s.cursor])
 		case modelPage:
 			if selected == "Enter a model name" {
-				s.page = customModelPage
-				s.custom = textinput.New()
-				s.custom.CharLimit = 200
-				s.custom.Width = max(1, m.width-4)
-				s.custom.SetValue(s.draft.Model)
-				return m, s.custom.Focus()
+				return m, s.startText(customModelPage, s.draft.Model, m.width)
+			}
+			if s.cursor == 0 {
+				selected = ""
+			}
+			if selected != s.draft.Model {
+				s.draft.Effort = ""
 			}
 			s.draft.Model = selected
-			if s.cursor == 0 {
-				s.draft.Model = ""
-			}
 			s.selectPage(effortPage, s.draft.Effort)
 		case effortPage:
+			if selected == manualEffort {
+				return m, s.startText(customEffortPage, s.draft.Effort, m.width)
+			}
 			s.draft.Effort = selected
 			if s.cursor == 0 {
 				s.draft.Effort = ""
 			}
-			s.team[teamRoles[s.role].key] = s.draft
-			s.message = ""
-			s.page, s.cursor = rolesPage, s.role
+			s.finishRole()
 		}
 	}
 	return m, nil
@@ -242,16 +302,28 @@ func (s *setupEditor) view(width, height int) string {
 	case modelPage:
 		title = role + " · " + assistantName(s.draft.Assistant)
 		hint = "Which model? Choose the default if you’re unsure."
+	case customHarnessPage:
+		title = role
+		hint = "Enter its terminal command name or full executable path."
+	case customEffortPage:
+		title = role
+		hint = "Enter the effort level your assistant accepts."
 	case customModelPage:
 		title = role
 		hint = "Type the model name from your assistant account."
 	case effortPage:
 		title = role
 		hint = "How much effort? Higher effort can take longer."
+		if s.draft.Model == "" && s.catalogs[s.draft.Assistant].Efforts[""] == nil {
+			hint = "Choose a named model to see its reported effort levels."
+		}
 	}
 	expanded := s.page == rolesPage && width >= 58 && height >= 18
 	heading := masthead(title, width, expanded, 0)
 	lines := append(strings.Split(heading, "\n"), trunc(hint, width))
+	if (s.page == modelPage || s.page == effortPage) && s.loading[s.draft.Assistant] {
+		lines = append(lines, trunc("Reading choices from "+assistantName(s.draft.Assistant)+"…", width))
+	}
 	if s.message != "" {
 		lines = append(lines, trunc(s.message, width))
 	}
@@ -259,7 +331,7 @@ func (s *setupEditor) view(width, height int) string {
 	if s.page == rolesPage {
 		footer = "↑↓ choose · Enter edit or save · Esc cancel"
 	}
-	if s.page == customModelPage {
+	if s.textPage() {
 		lines = append(lines, s.custom.View())
 		footer = "Enter continue · Esc back"
 	} else {
@@ -268,8 +340,15 @@ func (s *setupEditor) view(width, height int) string {
 		start := max(0, s.cursor-limit+1)
 		for i := start; i < min(len(rows), start+limit); i++ {
 			label := rows[i]
-			if s.page == assistantPage && i < 2 && !slices.Contains(s.available, strings.ToLower(label)) {
-				label = fmt.Sprintf("%s (not installed)", label)
+			if s.page == modelPage && i == 0 {
+				if name := s.catalogs[s.draft.Assistant].Default; name != "" {
+					label += " · " + name
+				}
+			}
+			if s.page == assistantPage && i < len(s.harnesses()) {
+				if _, err := exec.LookPath(s.harnesses()[i]); err != nil {
+					label = fmt.Sprintf("%s (not installed)", label)
+				}
 			}
 			if i == s.cursor {
 				lines = append(lines, selStyle.Render(trunc("> "+label, width)))
@@ -281,31 +360,40 @@ func (s *setupEditor) view(width, height int) string {
 	return strings.Join(append(lines, trunc(footer, width)), "\n")
 }
 
-// Reading the bundled catalog needs no model account or network connection.
-// Older Codex versions still offer the default and manual model choices.
-type catalogMsg struct {
-	editor *setupEditor
-	names  []string
+func (s *setupEditor) textPage() bool {
+	return s.page == customModelPage || s.page == customEffortPage || s.page == customHarnessPage
+}
+func (s *setupEditor) startText(page setupPage, value string, width int) tea.Cmd {
+	s.page = page
+	s.message = ""
+	s.custom = textinput.New()
+	s.custom.Width = max(1, width-4)
+	s.custom.SetValue(value)
+	return s.custom.Focus()
+}
+func (s *setupEditor) finishRole() {
+	s.team[teamRoles[s.role].key] = s.draft
+	s.message = ""
+	s.page, s.cursor = rolesPage, s.role
 }
 
-func (s *setupEditor) loadCodexModels() tea.Msg {
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	msg := catalogMsg{editor: s}
-	data, err := exec.CommandContext(ctx, "codex", "debug", "models", "--bundled").Output()
-	if err != nil {
-		return msg
+type catalogMsg struct {
+	editor  *setupEditor
+	harness string
+	catalog config.ModelCatalog
+}
+
+func (m *Model) chooseHarness(name string) tea.Cmd {
+	s := m.setup
+	if s.draft.Assistant != name {
+		s.draft = config.Assistant{Assistant: name}
 	}
-	var catalog struct {
-		Models []struct{ Slug, Visibility string }
+	s.message = ""
+	s.selectPage(modelPage, s.draft.Model)
+	if _, ok := s.catalogs[name]; ok || s.loading[name] {
+		return nil
 	}
-	if json.Unmarshal(data, &catalog) != nil {
-		return msg
-	}
-	for _, model := range catalog.Models {
-		if model.Slug != "" && model.Visibility == "list" {
-			msg.names = append(msg.names, model.Slug)
-		}
-	}
-	return msg
+	s.loading[name] = true
+	repo := m.repo
+	return func() tea.Msg { return catalogMsg{s, name, config.LoadCatalog(repo, name)} }
 }

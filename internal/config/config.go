@@ -14,16 +14,18 @@ import (
 
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
-	Team           Team             `json:"team,omitempty"`
-	AutoMerge      bool             `json:"auto_merge"`
-	Profile        Profile          `json:"profile"`
-	Profiles       []Profile        `json:"profiles,omitempty"`
-	Phases         map[string]Phase `json:"phases"`
-	Commands       Commands         `json:"commands"`
-	Discovered     []string         `json:"discovered_harnesses,omitempty"`
-	RetryLimit     int              `json:"retry_limit"`
-	ConflictPolicy string           `json:"conflict_policy"`
-	Remote         Remote           `json:"remote,omitempty"`
+	Harnesses      []string          `json:"harnesses,omitempty"`
+	Prompts        map[string]string `json:"prompts,omitempty"`
+	Team           Team              `json:"team,omitempty"`
+	AutoMerge      bool              `json:"auto_merge"`
+	Profile        Profile           `json:"profile"`
+	Profiles       []Profile         `json:"profiles,omitempty"`
+	Phases         map[string]Phase  `json:"phases"`
+	Commands       Commands          `json:"commands"`
+	Discovered     []string          `json:"discovered_harnesses,omitempty"`
+	RetryLimit     int               `json:"retry_limit"`
+	ConflictPolicy string            `json:"conflict_policy"`
+	Remote         Remote            `json:"remote,omitempty"`
 }
 
 // Remote is opt-in delivery. An empty URL leaves every remote action off.
@@ -195,10 +197,18 @@ func Ensure(repo string) error {
 }
 
 func Discover() []string {
-	names := []string{"claude", "codex", "aider", "agent", "cursor-agent"}
+	names := []string{"codex", "claude", "grok", "opencode", "aider", "cursor-agent", "agent"}
+	seen := map[string]bool{}
 	var found []string
 	for _, name := range names {
-		if _, err := exec.LookPath(name); err == nil {
+		if path, err := exec.LookPath(name); err == nil {
+			resolved, err := filepath.EvalSymlinks(path)
+			if err == nil {
+				if seen[resolved] {
+					continue
+				}
+				seen[resolved] = true
+			}
 			found = append(found, name)
 		}
 	}

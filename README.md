@@ -5,8 +5,8 @@ VibeQ helps you describe a change, choose an AI assistant to make it, and review
 ## Set up your project
 
 1. Open `vibeq` in your project. On first launch, choose your assistants. To change your choices later, type **/setup**.
-2. Choose **General work**, pick Claude or Codex, and keep the default model and effort if you’re unsure. You’ll need the assistant installed and signed in on this computer.
-3. Want Claude to handle the look of your app? Choose **Design and frontend → Claude**, then **Save settings**. Try **Design: Make the navigation easier to use on a phone.**
+2. Choose **General work**, pick an installed assistant such as Grok, OpenCode, Claude Code, or Codex, and keep the default model and effort if you’re unsure. You’ll need the assistant installed and signed in on this computer.
+3. Want Claude to handle the look of your app? Choose **Design and frontend → Claude Code**, then **Save settings**. Try **Design: Make the navigation easier to use on a phone.**
 
 You can also choose separate assistants for planning, reviewing, and fixing a change. [Choose your assistants](docs/work-profiles.md)
 
@@ -53,6 +53,10 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 2. **Submit a prompt.** To set a one-time acceptance check, enter `/check test -s .vibeq-change.md`, then type your prompt and press Enter. A successful enqueue clears the prompt and check. A failed enqueue keeps both so you can retry. Enter `/check` alone to clear the override.
 3. **Open a task.** Press Tab to focus the list, then Enter to see the task name, status, and changed files. Press `a` to accept a pending plan or `e` to discuss changes. Enter sends your feedback and the worker returns a revised proposal. Press `l` for phase and commit details, or `f` to submit a follow-up on the same branch in the same mode. When manual merging is enabled for Vibes or Vibing, use `m` on a ready task or selected child.
 4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. A merge conflict pauses automatic delivery for review. The worker waits while the target checkout has local changes or an active Git operation. It resumes when the checkout becomes available. Work and verification run in private worktrees. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
+
+**See project usage.** The main screen shows reported tokens across all tasks and branches, grouped by model. Open `/tokens` for the full breakdown. Older or custom tasks appear when they reported usage. Counts with no recorded model appear under **Unknown model**.
+
+**Customize the phase prompts.** Type `/prompts`, choose **plan**, **work**, **validation**, or **rework**, and write instructions in your own words. For example, under **validation**, enter “Check that the form works using only the keyboard.” Press **Ctrl+S** to save for new tasks. **Ctrl+R** clears the instructions and **Esc** discards edits. VibeQ supplies the task, approved plan, and check results when each step needs them.
 
 **Watch a task work.** Select the task and press Enter. Its latest output appears automatically and refreshes as the assistant or command writes. Press **o** to expand it, **↑** or **Page Up** to pause and read earlier lines, **Space** to follow the newest output, and **Esc** to return to the task. For tasks split into smaller jobs, each section names the job and step. You can reopen a completed task to read its recent output. Commands that buffer their own output appear when they flush it.
 

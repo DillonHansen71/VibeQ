@@ -41,7 +41,10 @@ func routeTask(ctx context.Context, st *store.Store, repo string, task store.Par
 		}
 		env = append(env, "VIBEQ_TASK_CONTEXT="+context)
 	}
-	out, _, err := execCmd(ctx, repo, cfg.Commands.Route, env, tasklog.Open(repo, task.ID, "Routing"))
+	out, tokens, err := execCmd(ctx, repo, cfg.Commands.Route, env, tasklog.Open(repo, task.ID, "Routing"))
+	if tokens != nil {
+		recordUsage(st, task.ID, map[string]int64{store.UnknownModel: int64(*tokens)})
+	}
 	if err != nil {
 		return fmt.Errorf("route: %v\n%s", err, trim(out))
 	}

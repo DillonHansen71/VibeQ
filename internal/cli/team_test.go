@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"vibeq/internal/config"
 	"vibeq/internal/paths"
 )
 
@@ -30,10 +31,10 @@ func TestTeamExampleRoutesAndRunsEachAssignment(t *testing.T) {
 set -eu
 printf 'claude %s\n' "$*" | cut -c1-75 >> "$TEAM_CALLS"
 case "$*" in
-  *'--model opus'*) echo '{"type":"result","result":"Implement and test the requested change."}' ;;
+  *'--model opus'*) cat >> "$TEAM_CALLS"; echo '{"type":"result","modelUsage":{"actual-planner":{"inputTokens":4,"outputTokens":2}},"result":"Implement and test the requested change."}' ;;
   *'--permission-mode plan'*)
-    cat >/dev/null
-    if test -f needs-repair; then echo '{"type":"result","result":"Repair the UI"}'; else echo '{"type":"result","result":"PASS"}'; fi ;;
+    cat >> "$TEAM_CALLS"
+    if test -f needs-repair; then echo '{"type":"result","result":"Repair the UI","modelUsage":{"actual-reviewer":{"inputTokens":11}}}'; else echo '{"type":"result","result":"PASS","modelUsage":{"actual-reviewer":{"outputTokens":3}}}'; fi ;;
   *'--effort high'*) cat > design.txt; touch needs-repair; echo '{"type":"result","result":"Wrote UI"}' ;;
   *'--effort medium'*) cat > repair.txt; rm needs-repair; echo '{"type":"result","result":"Repaired UI"}' ;;
   *) exit 1 ;;
@@ -44,9 +45,15 @@ set -eu
 echo "codex $*" >> "$TEAM_CALLS"
 test "$1" = exec
 cat > general.txt
+printf 'model: actual-codex\ntokens used\n1,234\n' >&2
 `,
 	} {
 		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, phase := range []string{"plan", "work", "validation", "rework"} {
+		if err := config.SavePrompt(repo, phase, "Instructions for "+phase); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -61,22 +68,67 @@ cat > general.txt
 	if task.Status != "complete" || task.Profile != "frontend" {
 		t.Fatalf("design task: %+v", task.Parent)
 	}
-	if out := git(t, repo, "show", "main:repair.txt"); !strings.Contains(out, "Repair the UI") {
+	if task.ModelTokens["actual-planner"] != 12 || task.ModelTokens["actual-reviewer"] != 14 {
+		t.Fatalf("lost usage across plan, rejected review, repair, or retry: %v", task.ModelTokens)
+	}
+	if out := git(t, repo, "show", "main:design.txt"); !strings.Contains(out, "Instructions for work") {
+		t.Fatal(out)
+	}
+	if out := git(t, repo, "show", "main:repair.txt"); !strings.Contains(out, "Repair the UI") || !strings.Contains(out, "Instructions for rework") {
 		t.Fatal(out)
 	}
 	run(t, repo, "submit", "--mode", "vibing", "--branch", "main", "Add a backend feature")
 	run(t, repo, "worker", "--once")
 	general := taskNamed(t, snap(t, repo), "backend")
-	if general.Profile != "general" || general.Status != "complete" {
+	if general.Profile != "general" || general.Status != "complete" || general.ModelTokens["actual-codex"] != 1234 {
 		t.Fatal(general.Parent)
 	}
 	calls, err := os.ReadFile(logfile)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"--permission-mode plan --model opus --effort high", "acceptEdits --model sonnet --effort high", "--permission-mode plan --model sonnet --effort medium", "acceptEdits --model sonnet --effort medium", "codex exec --sandbox workspace-write -"} {
+	for _, want := range []string{"Instructions for plan", "Instructions for validation", "--permission-mode plan --model opus --effort high", "acceptEdits --model sonnet --effort high", "--permission-mode plan --model sonnet --effort medium", "acceptEdits --model sonnet --effort medium", "codex exec --sandbox workspace-write -"} {
 		if !strings.Contains(string(calls), want) {
 			t.Fatalf("missing %q in %s", want, calls)
 		}
+	}
+}
+
+func TestGrokAndOpenCodeAssignmentsRun(t *testing.T) {
+	repo := initRepo(t)
+	run(t, repo, "init")
+	if err := config.SaveTeam(repo, config.Team{"general": {Assistant: "opencode", Effort: "deep"}, "planning": {Assistant: "grok", Model: "planner", Effort: "xhigh"}}); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	for name, script := range map[string]string{
+		"opencode": `#!/bin/sh
+set -eu
+case "$*" in
+  'run --agent plan --variant deep --format json') cat >/dev/null; text=PASS ;;
+  'run --agent build --variant deep --format json') cat > task.txt; text="Wrote task" ;;
+  'export ses_1') echo '{"messages":[{"info":{"id":"msg_1","providerID":"local","modelID":"builder"}}]}'; exit 0;;
+  *) exit 2;;
+esac
+echo '{"type":"step_finish","sessionID":"ses_1","part":{"messageID":"msg_1","tokens":{"input":7,"output":3,"total":10}}}'
+printf '{"type":"text","part":{"text":"%s"}}\n' "$text"
+`,
+		"grok": `#!/bin/sh
+set -eu
+test "$*" = '-p --permission-mode plan --model planner --effort xhigh --output-format streaming-messages-json --include-partial-messages'
+cat >/dev/null
+echo '{"type":"result","result":"Write the file","modelUsage":{"grok-resolved":{"inputTokens":6,"outputTokens":2,"cacheReadInputTokens":3}}}'
+`,
+	} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(t, repo, "submit", "--mode", "vibing", "--branch", "main", "Write a task file")
+	run(t, repo, "worker", "--once")
+	task := taskNamed(t, snap(t, repo), "Write a task")
+	if task.Status != "complete" || task.ModelTokens["local/builder"] != 20 || task.ModelTokens["grok-resolved"] != 11 {
+		t.Fatalf("status %s, usage %v", task.Status, task.ModelTokens)
 	}
 }

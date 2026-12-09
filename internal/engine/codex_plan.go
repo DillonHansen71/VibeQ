@@ -15,10 +15,10 @@ import (
 
 // Codex exposes its native Plan mode through the app-server turn protocol.
 // The completed plan item is the proposal shown to the user.
-func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant, output io.Writer) (string, error) {
+func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant, output io.Writer, usage map[string]int64) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "codex", "app-server")
+	cmd := exec.CommandContext(ctx, assignment.Assistant, "app-server")
 	cmd.Dir = dir
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -52,7 +52,7 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 	}); err != nil {
 		return "", err
 	}
-	var plan string
+	var plan, model string
 	streamed := map[string]bool{}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 16<<20)
@@ -69,7 +69,10 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 			Params struct {
 				Item          struct{ ID, Type, Text, AggregatedOutput string }
 				ItemID, Delta string
-				Turn          struct {
+				TokenUsage    struct {
+					Total struct{ InputTokens, CachedInputTokens, OutputTokens int64 }
+				}
+				Turn struct {
 					Status string
 					Error  *struct{ Message string }
 				}
@@ -101,12 +104,16 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 			if assignment.Effort != "" {
 				msg.Result.ReasoningEffort = &assignment.Effort
 			}
+			model = msg.Result.Model
 			settings := object{"model": msg.Result.Model, "reasoning_effort": msg.Result.ReasoningEffort, "developer_instructions": nil}
 			err = request(3, "turn/start", object{
 				"threadId":          msg.Result.Thread.ID,
 				"collaborationMode": object{"mode": "plan", "settings": settings},
 				"input":             []object{{"type": "text", "text": prompt + "\nReturn a proposed plan in this turn. Include assumptions or open questions in the plan for the user to discuss."}},
 			})
+		case msg.Method == "thread/tokenUsage/updated":
+			total := msg.Params.TokenUsage.Total
+			usage[model] = max(0, total.InputTokens-total.CachedInputTokens) + max(0, total.OutputTokens)
 		case msg.Method == "item/plan/delta" || msg.Method == "item/agentMessage/delta" || msg.Method == "item/commandExecution/outputDelta":
 			if msg.Params.Delta != "" {
 				io.WriteString(output, msg.Params.Delta)

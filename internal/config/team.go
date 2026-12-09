@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"vibeq/internal/paths"
 )
@@ -24,7 +26,15 @@ type Assistant struct {
 // NeedsSetup identifies the empty settings file created for a new project.
 func NeedsSetup(repo string) bool {
 	data, err := os.ReadFile(paths.Config(repo))
-	return os.IsNotExist(err) || (err == nil && strings.TrimSpace(string(data)) == "{}")
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(data, &fields) != nil {
+		return false
+	}
+	delete(fields, "prompts")
+	return len(fields) == 0
 }
 
 func (team Team) Validate() error {
@@ -35,14 +45,18 @@ func (team Team) Validate() error {
 		if !slices.Contains([]string{"general", "frontend", "planning", "review", "repair"}, role) {
 			return fmt.Errorf("unknown assistant role %q", role)
 		}
-		if a.Assistant != "claude" && a.Assistant != "codex" {
-			return fmt.Errorf("choose Claude or Codex for %s", role)
-		}
-		if !slices.Contains([]string{"", "low", "medium", "high"}, a.Effort) {
-			return fmt.Errorf("choose default, low, medium, or high effort for %s", role)
+		if !ValidExecutable(a.Assistant) {
+			return fmt.Errorf("enter the assistant executable for %s", role)
 		}
 	}
 	return nil
+}
+
+func ValidExecutable(name string) bool {
+	if filepath.IsAbs(name) {
+		return !strings.ContainsAny(name, "\n\r\x00")
+	}
+	return name != "" && name != "." && name != ".." && !strings.HasPrefix(name, "-") && !strings.ContainsAny(name, "/ \t\n\r\x00")
 }
 
 func (team Team) For(role string) Assistant {
@@ -73,10 +87,51 @@ func (team Team) Worker(profile string, repair bool) Assistant {
 // SaveTeam edits only the settings owned by the picker. In particular a
 // project can keep its own checks, merge policy, and custom settings.
 func SaveTeam(repo string, team Team) error {
+	return SaveSetup(repo, team, nil)
+}
+
+func SaveSetup(repo string, team Team, additions []string) error {
 	if err := team.Validate(); err != nil {
 		return err
 	}
+	return editSettings(repo, func(fields map[string]json.RawMessage) error {
+		if len(additions) > 0 {
+			var registered []string
+			if raw := fields["harnesses"]; raw != nil {
+				if err := json.Unmarshal(raw, &registered); err != nil {
+					return err
+				}
+			}
+			for _, name := range additions {
+				if !ValidExecutable(name) {
+					return fmt.Errorf("invalid assistant name %q", name)
+				}
+				if !slices.Contains(registered, name) {
+					registered = append(registered, name)
+				}
+			}
+			data, err := json.Marshal(registered)
+			if err != nil {
+				return err
+			}
+			fields["harnesses"] = data
+		}
+		value, err := json.Marshal(team)
+		fields["team"] = value
+		return err
+	})
+}
+
+func editSettings(repo string, edit func(map[string]json.RawMessage) error) error {
 	path := paths.Config(repo)
+	dir, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	if err := syscall.Flock(int(dir.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return err
@@ -88,8 +143,7 @@ func SaveTeam(repo string, team Team) error {
 	if fields == nil {
 		fields = make(map[string]json.RawMessage)
 	}
-	fields["team"], err = json.Marshal(team)
-	if err != nil {
+	if err := edit(fields); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(fields, "", "  ")
@@ -134,9 +188,14 @@ func (a Assistant) Options() []string {
 		args = append(args, "--model", a.Model)
 	}
 	if a.Effort != "" {
-		if a.Assistant == "codex" {
+		switch filepath.Base(a.Assistant) {
+		case "codex":
 			args = append(args, "-c", "model_reasoning_effort="+strconv.Quote(a.Effort))
-		} else {
+		case "opencode":
+			args = append(args, "--variant", a.Effort)
+		case "aider":
+			args = append(args, "--reasoning-effort", a.Effort)
+		default:
 			args = append(args, "--effort", a.Effort)
 		}
 	}
@@ -151,20 +210,44 @@ func (a Assistant) command(review bool) []string {
 printf '%s\n' "$verdict"
 test "$verdict" = PASS`
 	}
-	args := []string{"sh", "-c", script, "vibeq", a.Assistant}
-	if a.Assistant == "claude" {
+	return append([]string{"sh", "-c", script, "vibeq"}, a.Invocation(review)...)
+}
+
+// Invocation takes the task on stdin. Model choices are always literal argv.
+func (a Assistant) Invocation(readOnly bool) []string {
+	args := []string{a.Assistant}
+	switch filepath.Base(a.Assistant) {
+	case "grok", "claude":
 		mode := "acceptEdits"
-		if review {
+		if readOnly {
 			mode = "plan"
 		}
-		return append(append(args, "-p", "--permission-mode", mode), a.Options()...)
+		args = append(args, "-p", "--permission-mode", mode)
+	case "opencode":
+		agent := "build"
+		if readOnly {
+			agent = "plan"
+		}
+		args = append(args, "run", "--agent", agent)
+	case "aider":
+		args = append(args, "--message-file", "/dev/stdin")
+		if readOnly {
+			args = append(args, "--chat-mode", "ask")
+		}
+	case "agent", "cursor-agent":
+		args = append(args, "-p")
+		if readOnly {
+			args = append(args, "--mode", "plan")
+		}
+	case "codex":
+		sandbox := "workspace-write"
+		if readOnly {
+			sandbox = "read-only"
+		}
+		args = append(args, "exec", "--sandbox", sandbox)
+		return append(append(args, a.Options()...), "-")
 	}
-	mode := "workspace-write"
-	if review {
-		mode = "read-only"
-	}
-	args = append(args, "exec", "--sandbox", mode)
-	return append(append(args, a.Options()...), "-")
+	return append(args, a.Options()...)
 }
 
 func FrontendRequest(prompt string) bool {

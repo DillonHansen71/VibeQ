@@ -34,6 +34,9 @@ type Model struct {
 	frame                    int
 	motion                   bool
 	setup                    *setupEditor
+	editPhase                *phaseEditor
+	showTokens               bool
+	tokenOffset              int
 	repo                     string
 	branch                   string
 	branches                 []string
@@ -95,18 +98,24 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
 	case catalogMsg:
 		if s := m.setup; s != nil && s == msg.editor {
-			if s.page == modelPage && s.draft.Assistant == "codex" {
-				selected := s.options()[s.cursor]
-				s.codexModels = msg.names
-				s.selectPage(modelPage, selected)
-			} else {
-				s.codexModels = msg.names
+			selected := ""
+			active := s.draft.Assistant == msg.harness && (s.page == modelPage || s.page == effortPage)
+			if active {
+				selected = s.options()[s.cursor]
+			}
+			delete(s.loading, msg.harness)
+			s.catalogs[msg.harness] = msg.catalog
+			if active {
+				s.selectPage(s.page, selected)
 			}
 		}
 		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.editPhase != nil {
+			m.editPhase.resize(msg.Width, msg.Height)
+		}
 		m.width = max(m.width, 1)
 		m.prompt.Width = max(1, m.width-4)
 		m.revision.Width = max(1, m.width-12)
@@ -121,8 +130,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		return m.onKey(msg)
 	}
+	if m.editPhase != nil {
+		return m.editPrompt(msg)
+	}
 	if m.setup != nil {
-		if m.setup.page == customModelPage {
+		if m.setup.textPage() {
 			var cmd tea.Cmd
 			m.setup.custom, cmd = m.setup.custom.Update(msg)
 			return m, cmd
@@ -145,6 +157,21 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
+	}
+	if m.editPhase != nil {
+		return m.editPrompt(msg)
+	}
+	if m.showTokens {
+		switch msg.String() {
+		case "esc", "q":
+			m.showTokens = false
+		case "up", "k":
+			m.tokenOffset = max(0, m.tokenOffset-1)
+		case "down", "j":
+			rows, _ := projectUsage(m.snap.Tasks)
+			m.tokenOffset = min(max(0, len(rows)-max(1, m.height-2)), m.tokenOffset+1)
+		}
+		return m, nil
 	}
 	if m.setup != nil {
 		return m.setupKey(msg)
@@ -461,6 +488,17 @@ func (m *Model) applySlash(text string) {
 		if m.motion {
 			m.flash = "Activity animation on"
 		}
+	case "/prompts":
+		for _, phase := range promptPhases {
+			if phase.value == arg {
+				m.openPhase(arg)
+				return
+			}
+		}
+		m.prompt.SetValue("/prompts ")
+	case "/tokens":
+		m.showTokens = true
+		m.tokenOffset = 0
 	case "/setup":
 		m.OpenSetup()
 	case "/help", "/h":
@@ -646,11 +684,20 @@ func (m Model) taskByID(id string) (store.Task, bool) {
 }
 
 func (m Model) View() string {
+	if m.editPhase != nil {
+		return m.editPhase.view(m.width)
+	}
+	if m.showTokens {
+		return m.tokenView()
+	}
 	if m.setup != nil {
 		return m.setup.view(m.width, m.height)
 	}
 	width := m.width
 	header := m.header(width)
+	if !m.detail && !m.help && m.slashMenu() == nil && m.height >= 8 {
+		header += "\n" + mutedStyle.Render(m.tokenLine(width))
+	}
 	if m.updateNotice != "" {
 		header += "\n" + titleStyle.Render(trunc(m.updateNotice, width))
 	}
@@ -905,6 +952,8 @@ func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
 		" o                 expand live output in task details",
+		" /prompts          customize instructions for a phase",
+		" /tokens           see all project token totals by model",
 		" /motion           turn the activity animation on or off",
 		" /setup            choose your assistants, models, and effort",
 		" /mode             choose Vibes, Vibing, or Vibe Maxing",
@@ -1120,14 +1169,12 @@ func phaseDur(p store.PhaseAttempt) string {
 	return end.Sub(start).Round(time.Millisecond).String()
 }
 
-func tokensOf(task store.Task) int {
-	n := 0
-	for _, p := range task.Phases {
-		if p.Tokens != nil {
-			n += *p.Tokens
-		}
+func tokensOf(task store.Task) int64 {
+	var total int64
+	for _, n := range task.ModelTokens {
+		total += n
 	}
-	return n
+	return total
 }
 
 func oneLine(s string) string {

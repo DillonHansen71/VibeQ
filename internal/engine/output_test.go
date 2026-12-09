@@ -58,7 +58,7 @@ func TestClaudeStreamOnlyShowsPublicOutput(t *testing.T) {
 		`{"type":"result","result":"hello"}`,
 	}, "\n")
 	var out strings.Builder
-	got, err := readClaude(strings.NewReader(input), &out)
+	got, err := readMessages(strings.NewReader(input), &out, map[string]int64{}, "")
 	if err != nil || got != "hello" || out.String() != "hello\n" {
 		t.Fatalf("%q %q %v", got, out.String(), err)
 	}

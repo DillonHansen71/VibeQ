@@ -2,58 +2,21 @@ package engine
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"os"
-	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"vibeq/internal/config"
+	"vibeq/internal/store"
 	"vibeq/internal/tasklog"
 )
 
-// Guided Claude sessions emit public text deltas while running. Keep the
-// final result separate so planning and review still consume one answer.
-func runClaude(ctx context.Context, dir string, args, env []string, prompt string, stream io.Writer) (string, error) {
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	args = append(args, "--verbose", "--output-format", "stream-json", "--include-partial-messages")
-	cmd := exec.CommandContext(ctx, "claude", args...)
-	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), env...)
-	cmd.Stdin = strings.NewReader(prompt)
-	var stderr bytes.Buffer
-	cmd.Stderr = io.MultiWriter(&stderr, stream)
-	pipe, err := cmd.StdoutPipe()
-	if err != nil {
-		return "", err
-	}
-	if err = cmd.Start(); err != nil {
-		return "", err
-	}
-	result, readErr := readClaude(pipe, stream)
-	if readErr != nil {
-		cancel()
-	}
-	waitErr := cmd.Wait()
-	if readErr != nil {
-		if detail := trim(stderr.String()); detail != "" {
-			return result, fmt.Errorf("%w: %s", readErr, detail)
-		}
-		return result, readErr
-	}
-	if waitErr != nil {
-		return result, fmt.Errorf("claude: %w: %s", waitErr, trim(stderr.String()))
-	}
-	return result, nil
-}
-
-func readClaude(input io.Reader, stream io.Writer) (string, error) {
+func readMessages(input io.Reader, stream io.Writer, usage map[string]int64, model string) (string, error) {
 	scan := bufio.NewScanner(input)
 	scan.Buffer(make([]byte, 4096), 16<<20)
 	var result string
@@ -61,18 +24,31 @@ func readClaude(input io.Reader, stream io.Writer) (string, error) {
 	var lastMessage strings.Builder
 	for scan.Scan() {
 		var msg struct {
-			Type, Result string
-			IsError      bool `json:"is_error"`
-			Event        struct {
+			Type, Result, Model string
+			ModelUsage          map[string]struct {
+				InputTokens, OutputTokens, CacheReadInputTokens, CacheCreationInputTokens int64
+			}
+			Usage *struct {
+				Input   int64 `json:"input_tokens"`
+				Output  int64 `json:"output_tokens"`
+				Read    int64 `json:"cache_read_input_tokens"`
+				Created int64 `json:"cache_creation_input_tokens"`
+			}
+			IsError bool `json:"is_error"`
+			Event   struct {
 				Type  string
 				Delta struct{ Type, Text string }
 				Block struct{ Type, Name string } `json:"content_block"`
 			}
 		}
 		if err := json.Unmarshal(scan.Bytes(), &msg); err != nil {
-			return "", fmt.Errorf("read Claude output: %w", err)
+			return "", fmt.Errorf("read assistant output: %w", err)
 		}
 		switch msg.Type {
+		case "system":
+			if msg.Model != "" {
+				model = msg.Model
+			}
 		case "stream_event":
 			switch msg.Event.Type {
 			case "message_start":
@@ -95,6 +71,13 @@ func readClaude(input io.Reader, stream io.Writer) (string, error) {
 			}
 		case "result":
 			result, failed, sawResult = msg.Result, msg.IsError, true
+			for name, counts := range msg.ModelUsage {
+				usage[name] = counts.InputTokens + counts.OutputTokens + counts.CacheReadInputTokens + counts.CacheCreationInputTokens
+			}
+			if len(msg.ModelUsage) == 0 && msg.Usage != nil {
+				u := msg.Usage
+				usage[model] = u.Input + u.Output + u.Read + u.Created
+			}
 			if result != "" && strings.TrimSpace(lastMessage.String()) != strings.TrimSpace(result) {
 				fmt.Fprintln(stream, result)
 			}
@@ -104,16 +87,25 @@ func readClaude(input io.Reader, stream io.Writer) (string, error) {
 		return "", err
 	}
 	if !sawResult {
-		return "", errors.New("Claude ended without a result")
+		return "", errors.New("assistant ended without a result")
 	}
 	if failed {
-		return result, fmt.Errorf("Claude reported an error: %s", trim(result))
+		return result, fmt.Errorf("assistant reported an error: %s", trim(result))
 	}
 	return result, nil
 }
 
-func execAssistant(ctx context.Context, dir string, argv, env []string, stream *tasklog.Writer, a config.Assistant, review bool) (string, *int, error) {
-	if a.Assistant != "claude" {
+func execAssistant(ctx context.Context, st *store.Store, parent, dir string, argv, env []string, stream *tasklog.Writer, a config.Assistant, review bool) (string, *int, error) {
+	if filepath.Base(a.Assistant) == "codex" {
+		var usage map[string]int64
+		out, tokens, err := runCommand(ctx, dir, argv, env, stream, func(stderr string) { usage = codexExecUsage(stderr, a.Model) })
+		if len(usage) > 0 {
+			recordUsage(st, parent, usage)
+			tokens = nil
+		}
+		return out, tokens, err
+	}
+	if filepath.Base(a.Assistant) != "claude" && filepath.Base(a.Assistant) != "grok" && filepath.Base(a.Assistant) != "opencode" {
 		return execCmd(ctx, dir, argv, env, stream)
 	}
 	defer stream.Close()
@@ -124,13 +116,13 @@ func execAssistant(ctx context.Context, dir string, argv, env []string, stream *
 		key, value, _ := strings.Cut(entry, "=")
 		values[key] = value
 	}
-	mode, prompt := "acceptEdits", values["VIBEQ_PROMPT"]
+	prompt := values["VIBEQ_PROMPT"]
 	if review {
-		mode = "plan"
 		prompt = fmt.Sprintf("Review the changes from %s to %s for this task:\n%s\nInspect the diff. Reply with exactly PASS if it meets the task or one short reason it needs repair.", values["VIBEQ_BASE"], values["VIBEQ_COMMIT"], prompt)
 	}
-	args := append([]string{"-p", "--permission-mode", mode}, a.Options()...)
-	out, err := runClaude(ctx, dir, args, env, prompt, stream)
+	args := a.Invocation(review)
+	usage := map[string]int64{}
+	out, err := runStructured(ctx, dir, args, env, prompt, stream, usage, a.Model)
 	if err == nil && review && strings.TrimSpace(out) != "PASS" {
 		err = errors.New("review requested changes")
 	}
@@ -138,6 +130,10 @@ func execAssistant(ctx context.Context, dir string, argv, env []string, stream *
 		fmt.Fprintln(stream, err)
 	}
 	tokens := parseTokens(out)
+	if len(usage) > 0 {
+		recordUsage(st, parent, usage)
+		tokens = nil
+	}
 	if len(out) > 4000 {
 		out = out[len(out)-4000:]
 	}

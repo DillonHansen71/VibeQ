@@ -128,10 +128,11 @@ type MergeAttempt struct {
 
 type Task struct {
 	Parent
-	Phases       []PhaseAttempt `json:"phases"`
-	Criteria     []Criterion    `json:"criteria"`
-	Subtasks     []Subtask      `json:"subtasks,omitempty"`
-	Dependencies []Dependency   `json:"dependencies,omitempty"`
+	ModelTokens  map[string]int64 `json:"model_tokens,omitempty"`
+	Phases       []PhaseAttempt   `json:"phases"`
+	Criteria     []Criterion      `json:"criteria"`
+	Subtasks     []Subtask        `json:"subtasks,omitempty"`
+	Dependencies []Dependency     `json:"dependencies,omitempty"`
 }
 
 type Schedule struct {
@@ -801,6 +802,10 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		return Snapshot{}, err
 	}
 	snap := Snapshot{}
+	usage, err := s.taskUsage()
+	if err != nil {
+		return Snapshot{}, err
+	}
 	for _, p := range parents {
 		phases, err := s.Phases(p.ID)
 		if err != nil {
@@ -818,7 +823,9 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		if err != nil {
 			return Snapshot{}, err
 		}
-		snap.Tasks = append(snap.Tasks, Task{Parent: p, Phases: phases, Criteria: criteria, Subtasks: subs, Dependencies: deps})
+		task := Task{Parent: p, Phases: phases, Criteria: criteria, Subtasks: subs, Dependencies: deps, ModelTokens: usage[p.ID]}
+		task.includePhaseTokens()
+		snap.Tasks = append(snap.Tasks, task)
 	}
 	snap.Inputs, err = s.listInputs(true)
 	if err != nil {
@@ -991,6 +998,13 @@ CREATE TABLE IF NOT EXISTS criteria (
   text TEXT NOT NULL,
   hash TEXT NOT NULL,
   command TEXT
+);
+
+CREATE TABLE IF NOT EXISTS task_model_tokens (
+  parent_id TEXT NOT NULL REFERENCES parents(id),
+  model TEXT NOT NULL,
+  tokens INTEGER NOT NULL,
+  PRIMARY KEY (parent_id, model)
 );
 
 CREATE TABLE IF NOT EXISTS phase_attempts (

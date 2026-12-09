@@ -432,7 +432,9 @@ func TestGuidedSetupChooseFrontendAndCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	bin := t.TempDir()
-	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(`#!/bin/sh
+echo '{"type":"control_response","response":{"response":{"models":[{"value":"sonnet","supportedEffortLevels":["low","high","max"]}]}}}'
+`), 0755); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
@@ -443,13 +445,24 @@ func TestGuidedSetupChooseFrontendAndCancel(t *testing.T) {
 	}
 	press(&m, tea.KeyDown) // Design
 	press(&m, tea.KeyEnter)
-	press(&m, tea.KeyUp) // From inherited to Claude
-	press(&m, tea.KeyEnter)
+	for i := 0; !strings.Contains(m.View(), "> Claude Code") && i < 12; i++ {
+		press(&m, tea.KeyDown)
+	}
+	next, load := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = next.(tui.Model)
+	if load == nil {
+		t.Fatal("missing catalog request")
+	}
+	send(&m, load())
 	press(&m, tea.KeyDown) // Sonnet
 	press(&m, tea.KeyEnter)
-	press(&m, tea.KeyUp) // High
+	if !strings.Contains(m.View(), "max") {
+		t.Fatal(m.View())
+	}
+	press(&m, tea.KeyDown)
+	press(&m, tea.KeyDown) // High
 	press(&m, tea.KeyEnter)
-	if !strings.Contains(m.View(), "Claude · sonnet · high") {
+	if !strings.Contains(m.View(), "Claude Code · sonnet · high") {
 		t.Fatal(m.View())
 	}
 	for range 4 {
@@ -488,6 +501,78 @@ func TestFirstTaskOpensSetupAndKeepsDraft(t *testing.T) {
 	}
 	press(&m, tea.KeyEsc)
 	if !strings.Contains(m.View(), "Change the title") || len(state(t, repo).Tasks) != 0 {
+		t.Fatal(m.View())
+	}
+}
+
+func TestEditPhasePromptFromSlashPicker(t *testing.T) {
+	repo := initRepo(t)
+	m := tui.New(repo)
+	typeText(&m, "/pro")
+	press(&m, tea.KeyTab)
+	if !strings.Contains(m.View(), "validation") {
+		t.Fatal(m.View())
+	}
+	typeText(&m, "val")
+	press(&m, tea.KeyEnter)
+	typeText(&m, "Check keyboard access.")
+	press(&m, tea.KeyEnter)
+	typeText(&m, "Check the focus order.")
+	press(&m, tea.KeyCtrlS)
+	cfg, err := config.Load(repo)
+	if err != nil || cfg.Prompts["validation"] != "Check keyboard access.\nCheck the focus order." {
+		t.Fatalf("%v %q", err, cfg.Prompts)
+	}
+	submit(&m, "/prompts validation")
+	press(&m, tea.KeyCtrlR)
+	press(&m, tea.KeyEsc)
+	submit(&m, "/prompts validation")
+	if !strings.Contains(m.View(), "Check keyboard") {
+		t.Fatal(m.View())
+	}
+	press(&m, tea.KeyCtrlR)
+	press(&m, tea.KeyCtrlS)
+	cfg, err = config.Load(repo)
+	if err != nil || len(cfg.Prompts) != 0 {
+		t.Fatalf("%v %q", err, cfg.Prompts)
+	}
+}
+
+func TestAddLocalHarnessAndViewItsProjectUsage(t *testing.T) {
+	repo := initRepo(t)
+	harness := filepath.Join(t.TempDir(), "local assistant")
+	if err := os.WriteFile(harness, []byte("#!/bin/sh\ncat > local.txt\nprintf 'Write the task file.\\nVIBEQ_TOKENS=1200\\n'\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	m := tui.New(repo)
+	submit(&m, "/setup")
+	press(&m, tea.KeyEnter)
+	for i := 0; !strings.Contains(m.View(), "> Add an installed assistant") && i < 12; i++ {
+		press(&m, tea.KeyDown)
+	}
+	press(&m, tea.KeyEnter)
+	typeText(&m, harness)
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyDown)
+	press(&m, tea.KeyEnter)
+	typeText(&m, "local-model")
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyUp)
+	press(&m, tea.KeyEnter)
+	cfg, err := config.Load(repo)
+	if err != nil || cfg.Team["general"].Assistant != harness {
+		t.Fatalf("%v %+v", err, cfg.Team)
+	}
+	submit(&m, "/mode vibe-maxing")
+	submit(&m, "Use the local assistant")
+	work(t, repo)
+	m = tui.New(repo)
+	if !strings.Contains(m.View(), "Project tokens · 2,400 · local-model 2,400") {
+		t.Fatal(m.View())
+	}
+	submit(&m, "/tokens")
+	if !strings.Contains(m.View(), "2,400  local-model") {
 		t.Fatal(m.View())
 	}
 }

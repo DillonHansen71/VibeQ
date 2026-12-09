@@ -17,6 +17,8 @@ var commands = []suggestion{
 	{"/motion", "Turn activity animation on or off"},
 	{"/branch", "Choose a target branch"},
 	{"/setup", "Choose assistants for this project"},
+	{"/prompts", "Edit instructions for each phase"},
+	{"/tokens", "See project tokens by model"},
 	{"/check", "Set or clear the next acceptance check"},
 	{"/help", "Show keyboard shortcuts"},
 	{"/quit", "Close help"},
@@ -56,6 +58,9 @@ func (m Model) slashMenu() *slashMenu {
 			if mode, err := config.ParseMode(query); err == nil {
 				query = config.ModeLabel(mode)
 			}
+		case "/prompts":
+			options = promptPhases
+			query = strings.ToLower(query)
 		case "/branch":
 			menu.current = m.branch
 			for _, name := range m.branches {
@@ -112,7 +117,7 @@ func (m *Model) handleSuggestion(menu *slashMenu, key tea.KeyMsg) bool {
 		m.slashChoice = ""
 		if menu.command == "" {
 			switch value {
-			case "/mode", "/branch":
+			case "/mode", "/branch", "/prompts":
 				value += " "
 			case "/check":
 				// Enter on the complete command retains its clear-override action.

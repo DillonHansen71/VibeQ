@@ -28,15 +28,21 @@ printf '%s\n' "$turn" > "$PLAN_TRACE"
 echo '{"method":"item/plan/delta","params":{"itemId":"plan1","delta":"Proposed "}}'
 echo '{"method":"item/plan/delta","params":{"itemId":"plan1","delta":"work"}}'
 echo '{"method":"item/completed","params":{"item":{"id":"plan1","type":"plan","text":"Proposed work"}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":15,"outputTokens":3}}}}'
+echo '{"method":"thread/tokenUsage/updated","params":{"tokenUsage":{"total":{"inputTokens":30,"cachedInputTokens":10,"outputTokens":5}}}}'
 echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
 `), 0755)
 	if err != nil {
 		t.Fatal(err)
 	}
 	var output strings.Builder
-	_, err = codexPlan(t.Context(), dir, "Plan the work", config.Assistant{Assistant: "codex", Model: "chosen-model", Effort: "high"}, &output)
+	usage := map[string]int64{}
+	_, err = codexPlan(t.Context(), dir, "Plan the work", config.Assistant{Assistant: "codex", Model: "chosen-model", Effort: "high"}, &output, usage)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if usage["chosen-model"] != 25 {
+		t.Fatal(usage)
 	}
 	if got := output.String(); got != "Proposed work\n" {
 		t.Fatalf("unexpected streamed plan %q", got)
