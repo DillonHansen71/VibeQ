@@ -32,16 +32,27 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 		return err
 	}
 	defer tx.Rollback()
-	var request, plan string
-	err = tx.QueryRow(`SELECT id,evidence FROM input_requests WHERE parent_id=? AND phase='plan' AND status='open'`, parent).Scan(&request, &plan)
+	var request, plan, transition string
+	var matches int
+	err = tx.QueryRow(`SELECT id,evidence,blocked_transition,count(*) OVER () FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition='rework_plan') AND status='open' AND (?='' OR id=?) ORDER BY created_at LIMIT 1`, parent, parent, expectedRequest, expectedRequest).Scan(&request, &plan, &transition, &matches)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("no plan awaiting approval")
 	}
 	if err != nil {
 		return err
 	}
-	if expectedRequest != "" && request != expectedRequest {
-		return fmt.Errorf("the proposal changed; review the current plan")
+	if matches > 1 {
+		return fmt.Errorf("several proposals are open; use the child ID to select a repair plan")
+	}
+	if transition == "rework_plan" {
+		status, response := "approved", "approved"
+		if feedback != "" {
+			status, response = "planning", "revision: "+feedback
+		}
+		if _, err = tx.Exec(`UPDATE input_requests SET status=?,response=? WHERE id=?`, status, response, request); err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	now := Now()
 	response := "approved"
@@ -74,12 +85,26 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 	return tx.Commit()
 }
 
+func (in InputRequest) WorkerActivity() string {
+	switch in.Status {
+	case "planning":
+		return "Preparing a rework plan"
+	case "approved":
+		return "Applying the approved rework plan"
+	default:
+		return ""
+	}
+}
+
 func (in InputRequest) IsCheckoutBlock() bool {
 	return in.Phase == "merge" && strings.HasPrefix(in.Summary, "target branch ") && strings.Contains(in.Summary, " is checked out at ")
 }
 
 // RecoveryHint also describes blockers saved by older workers.
 func (in InputRequest) RecoveryHint() string {
+	if in.BlockedTransition == "rework_plan" {
+		return "Approve the proposed repair or discuss a change."
+	}
 	if in.Phase == "plan" {
 		return "Review the proposed work and acceptance criteria below."
 	}
@@ -109,4 +134,30 @@ func (s *Store) RecentTaskSummaries(id, branch string) (string, error) {
 		fmt.Fprintf(&summary, "%s: %s\n", status, strings.Join(strings.Fields(prompt), " "))
 	}
 	return summary.String(), rows.Err()
+}
+
+func (s *Store) PlanDiscussion(parent string) (string, error) {
+	rows, err := s.db.Query(`SELECT evidence,response FROM input_requests WHERE parent_id=? AND phase='plan' AND status='resolved' ORDER BY created_at`, parent)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var discussion strings.Builder
+	for rows.Next() {
+		var plan, reply string
+		if err := rows.Scan(&plan, &reply); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&discussion, "Previous proposal:\n%s\nUser: %s\n", plan, reply)
+	}
+	return discussion.String(), rows.Err()
+}
+
+func (s *Store) ApprovedPlan(parent string) (string, error) {
+	var plan string
+	err := s.db.QueryRow(`SELECT evidence FROM phase_attempts WHERE parent_id=? AND phase='plan' AND status='passed' ORDER BY started_at DESC LIMIT 1`, parent).Scan(&plan)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return plan, err
 }

@@ -29,30 +29,31 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
-	repo         string
-	branch       string
-	branches     []string
-	checkoutHint string
-	updateNotice string
-	childID      string
-	check        string
-	mode         string
-	revision     textinput.Model
-	revisionID   string
-	profile      string
-	discovered   []string
-	focus        int
-	slashChoice  string
-	prompt       textinput.Model
-	snap         store.Snapshot
-	order        []string
-	cursor       int
-	detail       bool
-	scroll       int
-	help         bool
-	flash        string
-	width        int
-	height       int
+	repo          string
+	branch        string
+	branches      []string
+	activity      bool
+	planChoice    string
+	summaryKey    string
+	changeSummary string
+	updateNotice  string
+	childID       string
+	check         string
+	mode          string
+	revision      textinput.Model
+	revisionID    string
+	focus         int
+	slashChoice   string
+	prompt        textinput.Model
+	snap          store.Snapshot
+	order         []string
+	cursor        int
+	detail        bool
+	scroll        int
+	help          bool
+	flash         string
+	width         int
+	height        int
 }
 
 var (
@@ -184,6 +185,9 @@ func (m *Model) openDetail() {
 		return
 	}
 	m.detail = true
+	m.planChoice = ""
+	m.activity = false
+	m.refreshSummary()
 	m.scroll = 0
 	m.childID = ""
 	m.cycleReadyChild(1)
@@ -222,7 +226,24 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.revisionID = ""
 		case "enter":
 			if feedback := strings.TrimSpace(m.revision.Value()); feedback != "" {
-				m.respondPlan(m.revisionID, feedback)
+				if strings.HasPrefix(m.revisionID, "follow:") {
+					task := m.selected()
+					if task == nil || m.revisionID != "follow:"+task.ID {
+						m.revisionID = ""
+						m.flash = "Task selection changed"
+						return m, nil
+					}
+					id, err := engine.Submit(m.repo, task.TargetBranch, feedback+"\nFollow-up to "+task.ID+": "+taskName(task.Prompt), "", task.Mode)
+					if err != nil {
+						m.flash = err.Error()
+						return m, nil
+					}
+					m.revisionID = ""
+					m.flash = "Queued follow-up " + id
+					m.reload()
+				} else {
+					m.respondPlan(m.revisionID, feedback)
+				}
 			}
 		default:
 			var cmd tea.Cmd
@@ -235,6 +256,18 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "q":
 		m.detail = false
 		return m, nil
+	case "l":
+		m.activity = !m.activity
+		m.scroll = 0
+	case "f":
+		if task := m.selected(); task != nil {
+			m.revisionID = "follow:" + task.ID
+			m.revision = textinput.New()
+			m.revision.Prompt = "Follow-up> "
+			m.revision.Placeholder = "Describe the next change"
+			m.revision.Width = max(1, m.width-12)
+			return m, m.revision.Focus()
+		}
 	case "a", "e":
 		if request := m.planRequest(); request != "" {
 			if msg.String() == "a" {
@@ -248,10 +281,17 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				return m, m.revision.Focus()
 			}
 		}
-	case "tab":
-		m.cycleReadyChild(1)
-	case "shift+tab":
-		m.cycleReadyChild(-1)
+	case "tab", "shift+tab":
+		dir := 1
+		if msg.String() == "shift+tab" {
+			dir = -1
+		}
+		if plans := m.pendingPlans(); len(plans) > 1 {
+			m.planChoice = plans[(slices.Index(plans, m.planRequest())+dir+len(plans))%len(plans)]
+			m.scroll = 0
+		} else {
+			m.cycleReadyChild(dir)
+		}
 	case "j", "down":
 		m.scroll++
 	case "k", "up":
@@ -266,13 +306,25 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m Model) planRequest() string {
+func (m Model) pendingPlans() []string {
+	var ids []string
 	if task := m.selected(); task != nil {
 		for _, in := range inputsFor(m.snap, task.ID) {
-			if in.Phase == "plan" {
-				return in.ID
+			if in.WorkerActivity() == "" && (in.Phase == "plan" || in.BlockedTransition == "rework_plan") {
+				ids = append(ids, in.ID)
 			}
 		}
+	}
+	return ids
+}
+
+func (m Model) planRequest() string {
+	ids := m.pendingPlans()
+	if slices.Contains(ids, m.planChoice) {
+		return m.planChoice
+	}
+	if len(ids) > 0 {
+		return ids[0]
 	}
 	return ""
 }
@@ -340,7 +392,7 @@ func (m *Model) applySlash(text string) {
 			return
 		}
 		m.mode = mode
-		m.flash = "Submission mode: " + mode
+		m.flash = "Submission mode: " + config.ModeLabel(mode)
 	case "/branch":
 		if arg == "" {
 			m.flash = "usage: /branch name"
@@ -479,18 +531,6 @@ func (m *Model) reload() {
 	if branches, err := gitx.Branches(m.repo); err == nil {
 		m.branches = branches
 	}
-	m.checkoutHint = ""
-	if paths, err := gitx.BranchCheckoutPaths(m.repo, m.branch); err != nil {
-		m.checkoutHint = "Could not check branch availability"
-	} else if len(paths) > 0 {
-		m.checkoutHint = "Target checkout · " + strings.Join(paths, ", ")
-	}
-	if cfg, err := config.Load(m.repo); err == nil {
-		m.discovered = cfg.Discovered
-		if cfg.Profile.Name != "" {
-			m.profile = cfg.Profile.Name
-		}
-	}
 	m.order = orderIDs(m.branch, snap.Tasks)
 	m.cursor = 0
 	for i, id := range m.order {
@@ -499,6 +539,7 @@ func (m *Model) reload() {
 			break
 		}
 	}
+	m.refreshSummary()
 }
 
 func (m Model) selected() *store.Task {
@@ -528,9 +569,6 @@ func (m Model) View() string {
 	header := m.header(width)
 	if m.updateNotice != "" {
 		header += "\n" + titleStyle.Render(trunc(m.updateNotice, width))
-	}
-	if !m.detail && m.checkoutHint != "" {
-		header += "\n" + warnStyle.Render(trunc(m.checkoutHint, width))
 	}
 	if m.flash != "" {
 		header += "\n" + warnStyle.Render(trunc(oneLine(m.flash), width))
@@ -584,23 +622,11 @@ func (m Model) header(width int) string {
 	if i := strings.LastIndex(name, "/"); i >= 0 {
 		name = name[i+1:]
 	}
-	branch, mode, profile := m.branch, m.mode, m.profile
+	branch, mode := m.branch, m.mode
 	if task := m.selected(); m.detail && task != nil {
-		branch, mode, profile = task.TargetBranch, task.Mode, task.Profile
+		branch, mode = task.TargetBranch, task.Mode
 	}
-	left := titleStyle.Render("vibeQ") + "  " + name + "  " + branch + "  " + mode
-	if profile != "" {
-		left += "  " + profile
-	}
-	line := trunc(left, width)
-	extra := ""
-	if len(m.discovered) > 0 {
-		extra = "found " + strings.Join(m.discovered, ", ")
-	}
-	if extra == "" {
-		return line
-	}
-	return line + "\n" + mutedStyle.Render(trunc(extra, width))
+	return trunc(titleStyle.Render("vibeQ")+"  "+name+" · "+branch+" · "+config.ModeLabel(mode), width)
 }
 
 func (m Model) listView(width, limit int) string {
@@ -617,9 +643,8 @@ func (m Model) listView(width, limit int) string {
 		}
 		lines = append(lines, titleStyle.Render(trunc(branch, width)))
 		for _, g := range groups {
-			lines = append(lines, colorStatus(g.key).Render(trunc("  "+statusLabel(g.key), width)))
 			for _, task := range g.tasks {
-				line := fmt.Sprintf("    ● %s", trunc(oneLine(task.Prompt), width/2))
+				line := fmt.Sprintf("    ● %s", trunc(taskName(task.Prompt), width/2))
 				meta := statusLabel(groupKey(task))
 				if d := age(task); d != "" {
 					meta += "  " + d
@@ -660,9 +685,14 @@ func (m Model) detailView(width, limit int) string {
 		return mutedStyle.Render("No task selected.")
 	}
 	var lines []string
-	lines = append(lines, titleStyle.Render(oneLine(full.Prompt)))
-	lines = append(lines, mutedStyle.Render(fmt.Sprintf("%s  %s  %s  base %s", full.ID, statusLabel(groupKey(full.Parent)), full.TargetBranch+"  "+full.Mode, shortHash(full.BaseCommit))))
+	lines = append(lines, titleStyle.Render(taskName(full.Prompt)), colorStatus(groupKey(full.Parent)).Render(statusLabel(groupKey(full.Parent))+" · "+full.TargetBranch), "")
+	lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(m.changeSummary), "\n")...)
+	lines = append(lines, "")
 	for _, in := range inputsFor(m.snap, full.ID) {
+		if activity := in.WorkerActivity(); activity != "" {
+			lines = append(lines, activity, in.Summary)
+			continue
+		}
 		step := in.BlockedTransition
 		for _, sub := range full.Subtasks {
 			if sub.ID == in.SubtaskID {
@@ -670,23 +700,46 @@ func (m Model) detailView(width, limit int) string {
 				break
 			}
 		}
-		details := "Waiting for " + step + "\n" + in.Summary + "\n" + in.RecoveryHint() + "\n" + strings.TrimSpace(in.Evidence)
+		details := in.Summary + "\n" + in.RecoveryHint() + "\n" + strings.TrimSpace(in.Evidence)
+		if in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
+			if in.ID != m.planRequest() {
+				continue
+			}
+			evidence := in.Evidence
+			if !m.activity && in.Phase == "plan" {
+				if routing, proposal, ok := strings.Cut(evidence, "\nImplementation plan\n"); ok {
+					evidence = proposal + "\n\n" + routing
+				}
+			}
+			if !m.activity && in.BlockedTransition == "rework_plan" {
+				if i := strings.LastIndex(evidence, "Rework plan\n"); i >= 0 {
+					evidence = evidence[i:]
+				}
+			}
+			details = in.Summary + "\n" + evidence
+			if in.SubtaskID != "" {
+				details = step + "\n" + details
+			}
+		}
 		lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(strings.TrimSpace(details)), "\n")...)
 		lines = append(lines, "")
 	}
-	if full.CandidateCommit != "" {
-		lines = append(lines, "candidate  "+shortHash(full.CandidateCommit))
-	}
-	if full.LandingCommit != "" {
-		lines = append(lines, okStyle.Render("landed     "+shortHash(full.LandingCommit)))
-	}
-	lines = append(lines, "")
-	if len(full.Criteria) > 0 {
-		lines = append(lines, mutedStyle.Render("checklist"))
-		for _, c := range full.Criteria {
-			lines = append(lines, fmt.Sprintf("  %s  %s", c.Kind, trunc(oneLine(c.Text), width-10)))
+	if m.activity {
+		lines = append(lines, "Task "+full.ID+" · base "+shortHash(full.BaseCommit))
+		if full.CandidateCommit != "" {
+			lines = append(lines, "candidate  "+shortHash(full.CandidateCommit))
+		}
+		if full.LandingCommit != "" {
+			lines = append(lines, okStyle.Render("landed     "+shortHash(full.LandingCommit)))
 		}
 		lines = append(lines, "")
+		if len(full.Criteria) > 0 {
+			lines = append(lines, mutedStyle.Render("checklist"))
+			for _, c := range full.Criteria {
+				lines = append(lines, fmt.Sprintf("  %s  %s", c.Kind, trunc(oneLine(c.Text), width-10)))
+			}
+			lines = append(lines, "")
+		}
 	}
 	if len(full.Subtasks) > 0 {
 		if full.SubmittedCheck != nil && *full.SubmittedCheck != "" {
@@ -714,22 +767,24 @@ func (m Model) detailView(width, limit int) string {
 		lines = append(lines, mutedStyle.Render(fmt.Sprintf("  %d of %d landed", done, len(full.Subtasks))))
 		lines = append(lines, "")
 	}
-	lines = append(lines, mutedStyle.Render("phases"))
-	for _, p := range full.Phases {
-		line := fmt.Sprintf("  %-16s %-11s %s", p.Phase, p.Status, phaseDur(p))
-		if p.CommitID != "" {
-			line += "  " + shortHash(p.CommitID)
+	if m.activity {
+		lines = append(lines, mutedStyle.Render("phases"))
+		for _, p := range full.Phases {
+			line := fmt.Sprintf("  %-16s %-11s %s", p.Phase, p.Status, phaseDur(p))
+			if p.CommitID != "" {
+				line += "  " + shortHash(p.CommitID)
+			}
+			lines = append(lines, colorStatus(p.Status).Render(line))
+			if ev := oneLine(p.Evidence); ev != "" && (p.Status == "failed" || p.Phase == "merge_acceptance" || p.Phase == "acceptance") {
+				lines = append(lines, mutedStyle.Render(trunc("    "+ev, width)))
+			}
 		}
-		lines = append(lines, colorStatus(p.Status).Render(line))
-		if ev := oneLine(p.Evidence); ev != "" && (p.Status == "failed" || p.Phase == "merge_acceptance" || p.Phase == "acceptance") {
-			lines = append(lines, mutedStyle.Render(trunc("    "+ev, width)))
+		for _, att := range m.snap.Merges {
+			if att.ParentID != full.ID {
+				continue
+			}
+			lines = append(lines, mutedStyle.Render(fmt.Sprintf("merge %s  expected %s  landing %s", att.Status, shortHash(att.ExpectedCommit), shortHash(att.LandingCommit))))
 		}
-	}
-	for _, att := range m.snap.Merges {
-		if att.ParentID != full.ID {
-			continue
-		}
-		lines = append(lines, mutedStyle.Render(fmt.Sprintf("merge %s  expected %s  landing %s", att.Status, shortHash(att.ExpectedCommit), shortHash(att.LandingCommit))))
 	}
 	start := min(m.scroll, max(0, len(lines)-limit))
 	visible := lines[start:min(len(lines), start+limit)]
@@ -742,7 +797,7 @@ func (m Model) detailView(width, limit int) string {
 func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
-		" /mode             choose Vibes, Vibing, or Vibe MAX",
+		" /mode             choose Vibes, Vibing, or Vibe Maxing",
 		" /branch <name>    target branch for the next prompt",
 		" /check <command>  acceptance command for the next prompt",
 		" /check            clear the acceptance override",
@@ -775,10 +830,16 @@ func (m Model) footer() string {
 	if m.detail {
 		focus = "detail"
 		if m.revisionID != "" {
-			return "enter send revision · esc cancel"
+			if strings.HasPrefix(m.revisionID, "follow:") {
+				return "Enter submit follow-up · Esc cancel"
+			}
+			return "Enter send revision · Esc cancel"
 		}
 		if m.planRequest() != "" {
-			return "a approve plan · e request changes · ↑↓ scroll · esc list"
+			if len(m.pendingPlans()) > 1 {
+				return "a approve plan · e discuss · Tab next proposal · Esc list"
+			}
+			return "a approve plan · e discuss changes · l details · ↑↓ scroll · esc list"
 		}
 		if task := m.selected(); task != nil && task.NeedsInput {
 			for _, in := range inputsFor(m.snap, task.ID) {
@@ -790,16 +851,22 @@ func (m Model) footer() string {
 		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
 			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
-				return "m merge " + sub.Key + " · tab next ready subtask"
+				return "m merge " + sub.Key + " · tab next ready subtask · l activity · f follow-up · esc list"
 			}
-			return "tab select ready subtask · esc list"
+			return "f follow-up · l activity · tab select ready subtask · esc list"
 		}
 		if task := m.selected(); task != nil && task.Status == "merge_pending" && !task.MergeRequested {
-			return "m request merge · ↑↓ scroll · esc list"
+			return "m request merge · l activity · f follow-up · esc list"
 		}
-		return "↑↓ scroll · esc list"
+		return "f follow-up · l activity · ↑↓ scroll · esc list"
 	}
-	return fmt.Sprintf("%s · %s · %s · tab focus · / commands", m.branch, check, focus)
+	if focus == "list" {
+		return "Enter open · ↑↓ select · Tab prompt"
+	}
+	if m.check != "" {
+		return check + " · Enter submit · Tab tasks"
+	}
+	return "Enter submit · / commands · Tab tasks"
 }
 
 func orderIDs(preferred string, tasks []store.Task) []string {

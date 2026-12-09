@@ -106,6 +106,14 @@ func TestSubmittedAndRoutedChecksGateFinalLanding(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			repo := initRepo(t)
 			writeRouteConfig(t, repo, tc.routed)
+			cfg, err := config.Load(repo)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg.RetryLimit = 0
+			if err := config.Save(repo, cfg); err != nil {
+				t.Fatal(err)
+			}
 			if tc.legacy {
 				cfg, err := config.Load(repo)
 				if err != nil {

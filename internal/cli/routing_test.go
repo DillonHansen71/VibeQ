@@ -18,6 +18,7 @@ func writeRouteConfig(t *testing.T, repo, parentCheck string) {
 	cfg := config.Default()
 	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 1
+	cfg.Phases["planning"] = config.Phase{Harness: "codex"}
 	cfg.Commands.Review = []string{"true"}
 	cfg.Commands.Acceptance = []string{"true"}
 	cfg.Profiles = []config.Profile{
@@ -242,7 +243,7 @@ func TestParentCheckRetryLimitZero(t *testing.T) {
 	if ui.Status == "complete" || !ui.NeedsInput {
 		t.Fatalf("parent check did not need input: %+v", ui)
 	}
-	if openInput(t, got, task.ID).Summary != "corrective retry limit exhausted" {
+	if !strings.HasPrefix(openInput(t, got, task.ID).Summary, "corrective retry limit exhausted") {
 		t.Fatalf("summary %q", openInput(t, got, task.ID).Summary)
 	}
 	if git(t, repo, "show", tip+":api.txt") != "v1" {

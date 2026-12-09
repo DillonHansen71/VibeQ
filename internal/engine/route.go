@@ -30,7 +30,7 @@ func routeTask(ctx context.Context, st *store.Store, repo string, task store.Par
 		return st.MarkRouted(task.ID, cfg.Profile.Name)
 	}
 	env := envFor(task, task.BaseCommit)
-	if task.Mode == config.Vibes {
+	if task.Mode != config.VibeMax {
 		context, err := st.RecentTaskSummaries(task.ID, task.TargetBranch)
 		if err != nil {
 			return err
@@ -50,7 +50,7 @@ func routeTask(ctx context.Context, st *store.Store, repo string, task store.Par
 		if len(plan.Deliverables) == 1 && plan.Deliverables[0].Profile != "" {
 			name = plan.Deliverables[0].Profile
 		}
-		if task.Mode == config.Vibes && len(plan.Deliverables) == 1 {
+		if task.Mode != config.VibeMax && len(plan.Deliverables) == 1 {
 			d := plan.Deliverables[0]
 			return st.SaveRouting(task.ID, name, plan.ParentCheck, nil, store.Criterion{Kind: "deliverable", Text: d.Prompt}, store.Criterion{Kind: "deliverable_check", Text: d.Check})
 		}
@@ -99,7 +99,7 @@ func jsonObject(out string) string {
 	return out[start : end+1]
 }
 
-func proposePlan(st *store.Store, task store.Parent, cfg config.Config, subs []store.Subtask) error {
+func proposePlan(ctx context.Context, repo string, st *store.Store, task store.Parent, cfg config.Config, subs []store.Subtask) error {
 	var plan strings.Builder
 	fmt.Fprintf(&plan, "Outcome: %s\n", task.Prompt)
 	if len(subs) == 0 {
@@ -133,13 +133,25 @@ func proposePlan(st *store.Store, task store.Parent, cfg config.Config, subs []s
 	for _, c := range criteria {
 		fmt.Fprintf(&plan, "%s: %s\n", c.Kind, c.Text)
 	}
+	previous, err := st.PlanDiscussion(task.ID)
+	if err != nil {
+		return err
+	}
+	proposal, err := planWithHarness(ctx, st, repo, task, cfg, task.BaseCommit, plan.String()+"\n"+previous)
+	if err != nil {
+		return block(st, task.ID, "planning", "planning", "Could not generate a plan", err.Error())
+	}
+	plan.WriteString("\nImplementation plan\n" + proposal)
+	if task.Mode != config.Vibes {
+		return st.RecordPhase(store.PhaseAttempt{ParentID: task.ID, Phase: "plan", Status: "passed", Evidence: plan.String()})
+	}
 	return block(st, task.ID, "plan", "plan", "Approve this plan to start work, or request changes.", plan.String())
 }
 
 // applySinglePlan binds the routed instructions and extra checks of a
-// childless Vibes proposal to work, candidate verification and landing.
+// childless verified task to work, candidate verification and landing.
 func applySinglePlan(st *store.Store, task *store.Parent, cfg *config.Config) error {
-	if task.Mode != config.Vibes {
+	if task.Mode == config.VibeMax {
 		return nil
 	}
 	criteria, err := st.Criteria(task.ID)

@@ -21,9 +21,9 @@ var commands = []suggestion{
 }
 
 var modes = []suggestion{
-	{config.Vibes, "Approve a plan before work starts"},
-	{config.Vibing, "Start automatically, then verify"},
-	{config.VibeMax, "Start automatically and skip verification"},
+	{config.Vibes, "Approve the initial plan and each repair"},
+	{config.Vibing, "Start and retry automatically, then ask for guidance"},
+	{config.ModeLabel(config.VibeMax), "Auto-accept plans and merge without verification"},
 }
 
 type slashMenu struct {
@@ -49,10 +49,10 @@ func (m Model) slashMenu() *slashMenu {
 		query = strings.TrimSpace(arg)
 		switch command {
 		case "/mode":
-			options, menu.current = modes, m.mode
+			options, menu.current = modes, config.ModeLabel(m.mode)
 			query = strings.ToLower(query)
 			if mode, err := config.ParseMode(query); err == nil {
-				query = mode
+				query = config.ModeLabel(mode)
 			}
 		case "/branch":
 			menu.current = m.branch

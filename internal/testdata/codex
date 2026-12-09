@@ -1,0 +1,16 @@
+#!/bin/sh
+# Minimal stdio server for the native planning integration tests.
+set -eu
+test "$1" = app-server
+IFS= read -r initialize
+case "$initialize" in *'"method":"initialize"'*) ;; *) exit 1 ;; esac
+echo '{"id":1,"result":{}}'
+IFS= read -r initialized
+IFS= read -r thread
+case "$thread" in *'"sandbox":"read-only"'*) ;; *) exit 1 ;; esac
+echo '{"id":2,"result":{"thread":{"id":"test"},"model":"test-model"}}'
+IFS= read -r turn
+case "$turn" in *'"mode":"plan"'*) ;; *) exit 1 ;; esac
+echo '{"id":3,"result":{}}'
+echo '{"method":"item/completed","params":{"item":{"type":"plan","text":"Inspect the affected files, implement the change and run the check."}}}'
+echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'

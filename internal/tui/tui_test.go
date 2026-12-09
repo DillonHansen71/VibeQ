@@ -28,9 +28,7 @@ func TestSubmitReopenAndRequestMerge(t *testing.T) {
 	}
 	next, _ = model.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	model = next.(tui.Model)
-	if err := engine.RunOnce(t.Context(), repo); err != nil {
-		t.Fatal(err)
-	}
+	work(t, repo)
 
 	reopened := tui.New(repo)
 	next, _ = reopened.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
@@ -63,6 +61,12 @@ func TestSubmitReopenAndRequestMerge(t *testing.T) {
 
 func initRepo(t *testing.T) string {
 	t.Helper()
+	// Exercise the native planner command line without a model account.
+	bin, err := filepath.Abs("../testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dir := t.TempDir()
 
 	git(t, dir, "init", "-b", "main")
@@ -168,7 +172,7 @@ func TestDraftAndNextCheckSurviveFailureAndClearOnSuccess(t *testing.T) {
 		t.Fatal(err)
 	}
 	press(&m, tea.KeyEnter)
-	if strings.Contains(m.View(), "> keep this draft") || !strings.Contains(m.View(), "check: config") {
+	if strings.Contains(m.View(), "> keep this draft") || strings.Contains(m.View(), "check: false") {
 		t.Fatalf("draft or override survived success:\n%s", m.View())
 	}
 	submit(&m, "use configured check")
@@ -185,10 +189,10 @@ func TestApproveSelectedChildrenFromDetail(t *testing.T) {
 	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.Commands.Route = []string{"echo", `{"deliverables":[{"key":"api","prompt":"api"},{"key":"ui","prompt":"ui"}]}`}
 	cfg.Commands.Work = []string{"sh", "-ec", `
-echo first > "$VIBEQ_PROMPT-first"
-git add "$VIBEQ_PROMPT-first"
+echo first > "$VIBEQ_TASK_PROMPT-first"
+git add "$VIBEQ_TASK_PROMPT-first"
 git -c user.name=test -c user.email=test@local commit -m first
-echo second > "$VIBEQ_PROMPT-second"`}
+echo second > "$VIBEQ_TASK_PROMPT-second"`}
 	if err := config.Save(repo, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -381,5 +385,42 @@ func TestSlashBranchPickerAndCheckArgument(t *testing.T) {
 	task := state(t, repo).Tasks[0]
 	if task.TargetBranch != "feature-7" || task.SubmittedCheck == nil || *task.SubmittedCheck != "test -s README.md" {
 		t.Fatalf("wrong branch or free-form check: %+v", task.Parent)
+	}
+}
+
+func TestTaskDetailShowsChangesAndSupportsFollowup(t *testing.T) {
+	repo := initRepo(t)
+	cfg, err := config.Load(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Commands.Work = []string{"sh", "-ec", "echo release > .vibeq-change.md; echo 'VIBEQ_SUMMARY=Documented the release procedure.'"}
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	m := tui.New(repo)
+	submit(&m, "write release notes")
+	work(t, repo)
+	m = tui.New(repo)
+	press(&m, tea.KeyTab)
+	press(&m, tea.KeyEnter)
+	view := m.View()
+	for _, part := range []string{"write release notes", "merge pending", "Documented the release procedure.", "Added .vibeq-change.md"} {
+		if !strings.Contains(view, part) {
+			t.Fatal(view)
+		}
+	}
+	if strings.Contains(view, "model_review") {
+		t.Fatal("phase log visible before opening activity")
+	}
+	typeText(&m, "l")
+	if !strings.Contains(m.View(), "model_review") {
+		t.Fatal(m.View())
+	}
+	typeText(&m, "f")
+	submit(&m, "add a usage example")
+	tasks := state(t, repo).Tasks
+	if len(tasks) != 2 || !strings.Contains(tasks[1].Prompt, tasks[0].ID) || tasks[1].TargetBranch != tasks[0].TargetBranch {
+		t.Fatalf("invalid follow-up: %+v", tasks)
 	}
 }

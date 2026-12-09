@@ -26,6 +26,7 @@ type Store struct {
 }
 
 type Parent struct {
+	Plan            string  `json:"-"` // Approved instructions loaded by the worker.
 	ID              string  `json:"id"`
 	Prompt          string  `json:"prompt"`
 	Mode            string  `json:"mode"`
@@ -336,26 +337,37 @@ func (s *Store) RequestMerge(id string) error {
 
 // ResolveRetry closes open input and lets the worker resume the blocked transition.
 func (s *Store) ResolveRetry(id string) error {
-	if _, err := s.GetSubtask(id); err == nil {
-		return s.resolveSubtaskRetry(id)
-	} else if !errors.Is(err, sql.ErrNoRows) {
-		return err
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	var n int
-	if err := tx.QueryRow(`SELECT COUNT(*) FROM input_requests WHERE parent_id = ? AND status = 'open'`, id).Scan(&n); err != nil {
+	res, err := tx.Exec(`UPDATE input_requests SET blocked_transition='rework_plan',status='planning',response='retry planning' WHERE (parent_id=? OR subtask_id=?) AND blocked_transition='repair_error' AND status='open'`, id, id)
+	if err != nil {
 		return err
 	}
+	if n, err := res.RowsAffected(); err != nil {
+		return err
+	} else if n > 0 {
+		return tx.Commit()
+	}
 	var awaitingPlan bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests WHERE parent_id=? AND status='open' AND phase='plan')`, id).Scan(&awaitingPlan); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition='rework_plan') AND status IN ('planning','approved','open'))`, id, id).Scan(&awaitingPlan); err != nil {
 		return err
 	}
 	if awaitingPlan {
 		return fmt.Errorf("review the proposed plan, then approve it or request a revision")
+	}
+	var child bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM subtasks WHERE id=?)`, id).Scan(&child); err != nil {
+		return err
+	}
+	if child {
+		return resolveSubtaskRetry(tx, id)
+	}
+	var n int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM input_requests WHERE parent_id = ? AND status = 'open'`, id).Scan(&n); err != nil {
+		return err
 	}
 	if n == 0 {
 		return fmt.Errorf("task %s has no open input", id)
@@ -603,9 +615,13 @@ func (s *Store) OpenInput(in InputRequest) error {
 }
 
 func (s *Store) ListOpenInputs() ([]InputRequest, error) {
+	return s.listInputs(false)
+}
+
+func (s *Store) listInputs(includeProcessing bool) ([]InputRequest, error) {
 	rows, err := s.db.Query(`SELECT id, parent_id, IFNULL(subtask_id,''), phase, blocked_transition, summary, IFNULL(evidence, ''), status,
 		IFNULL(response, ''), created_at, IFNULL(resolved_at, '')
-		FROM input_requests WHERE status = 'open' ORDER BY created_at`)
+		FROM input_requests WHERE status = 'open' OR (? AND status IN ('planning','approved')) ORDER BY created_at`, includeProcessing)
 	if err != nil {
 		return nil, err
 	}
@@ -804,9 +820,31 @@ func (s *Store) Snapshot() (Snapshot, error) {
 		}
 		snap.Tasks = append(snap.Tasks, Task{Parent: p, Phases: phases, Criteria: criteria, Subtasks: subs, Dependencies: deps})
 	}
-	snap.Inputs, err = s.ListOpenInputs()
+	snap.Inputs, err = s.listInputs(true)
 	if err != nil {
 		return Snapshot{}, err
+	}
+	// A repair being planned or applied is worker activity. Present an input
+	// badge only for an outstanding human decision, including on routed tasks.
+	open, processing := map[string]bool{}, map[string]bool{}
+	for _, in := range snap.Inputs {
+		owners := processing
+		if in.Status == "open" {
+			owners = open
+		}
+		owners[in.ParentID], owners[in.SubtaskID] = true, true
+	}
+	for i := range snap.Tasks {
+		task := &snap.Tasks[i]
+		if processing[task.ID] && !open[task.ID] {
+			task.Status, task.NeedsInput = "running", false
+		}
+		for j := range task.Subtasks {
+			sub := &task.Subtasks[j]
+			if processing[sub.ID] && !open[sub.ID] {
+				sub.Status, sub.NeedsInput = "running", false
+			}
+		}
 	}
 	snap.Merges, err = s.ListMergeAttempts()
 	if err != nil {

@@ -4,7 +4,8 @@
 
 ### Added
 
-- Select Vibes, Vibing, or Vibe MAX with `/mode` or `--mode` on submissions and schedules. Type `/` to browse and autocomplete commands, modes, and target branches with the arrow keys, Tab, and Enter. Approve or revise a Vibes plan before work starts. Vibe MAX skips verification and still requires merge approval.
+- Select a mode with `/mode` or `--mode`. Vibes asks you to approve or discuss harness-generated implementation and repair plans. Vibing starts automatically and asks for guidance after its repair budget is exhausted. Vibe Maxing accepts plans, skips validation, and merges automatically. Existing `vibe-max` commands still work. Type `/` for keyboard completion.
+- Task details show the task name, status, changed files, and the outcome when a work command prints `VIBEQ_SUMMARY=<text>`. Press `l` for activity or `f` to submit a follow-up. Configure a native planning harness or `commands.plan` for new tasks.
 - Use `vibeq version`, `vibeq update --check`, and `vibeq update` to inspect and update an installation. The TUI checks for updates at startup. Stable installations follow Git version tags, and `--channel main` follows the source branch.
 - Route a prompt into dependent subtasks with separate work profiles and checks. Approve ready children from the TUI and see how many have landed.
 - Schedule prompts on a target branch and configure upstream fast-forwards, pushes, and local pull-request records. Completing an occurrence consumes its due time so automatic landing cannot immediately replay it.
@@ -12,7 +13,7 @@
 
 ### Fixed
 
-- Landing preserves the full reviewed change when a harness creates multiple commits. Validated Vibes and Vibing tasks now merge automatically, including into a single clean target checkout. The worker keeps that branch attached and resumes after local edits or a Git operation clear. Set `auto_merge` to `false` to retain manual approval for new tasks.
+- Landing preserves the full reviewed change when a harness creates multiple commits. Validated Vibes and Vibing tasks now merge automatically, including into a single clean target checkout. The worker keeps that branch attached, preserves branches checked out by a harness in private worktrees, and resumes after local edits or a Git operation clear. Set `auto_merge` to `false` to retain manual approval for new tasks.
 - A submitted acceptance check runs on the combined result before the last required child lands. Retrying a blocked parent resumes its affected children.
 - When a candidate fails verification and retries remain, a configured rework command can repair it. VibeQ verifies the repaired commit before offering to merge.
 - Tasks waiting for child approval allow unrelated queued work to proceed.

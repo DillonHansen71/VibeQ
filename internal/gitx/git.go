@@ -198,7 +198,8 @@ func statusPorcelain(worktree string) (string, bool, error) {
 }
 
 // EnsureDetached creates or resets a vibeQ worktree at commit.
-// reset and clean run only after the path is checked to live under .vibeq/worktrees.
+// Checkout and clean run only inside .vibeq/worktrees. Always detach first
+// because a previous work command may have switched to a named branch.
 func EnsureDetached(repo, worktree, commit string) error {
 	if err := assertOurs(repo, worktree); err != nil {
 		return err
@@ -207,7 +208,7 @@ func EnsureDetached(repo, worktree, commit string) error {
 		return err
 	}
 	if _, err := os.Stat(filepath.Join(worktree, ".git")); err == nil {
-		if _, err := run(git(worktree, "reset", "--hard", commit)); err != nil {
+		if _, err := run(git(worktree, "checkout", "--detach", "--force", commit)); err != nil {
 			return err
 		}
 		_, err = run(git(worktree, "clean", "-fd"))
@@ -509,4 +510,28 @@ func run(cmd *exec.Cmd) (string, error) {
 		return s, fmt.Errorf("%s: %w (%s)", strings.Join(cmd.Args, " "), err, s)
 	}
 	return s, nil
+}
+
+// ChangedFiles describes the changes introduced by one candidate, independent
+// of later activity on its target branch.
+func ChangedFiles(repo, base, commit string) ([]string, error) {
+	raw, err := git(repo, "diff", "--no-renames", "--name-status", "-z", base, commit, "--").Output()
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Split(string(raw), "\x00")
+	var files []string
+	for i := 0; i+1 < len(fields); i += 2 {
+		verb := "Changed"
+		switch fields[i] {
+		case "A":
+			verb = "Added"
+		case "D":
+			verb = "Deleted"
+		case "M":
+			verb = "Updated"
+		}
+		files = append(files, verb+" "+strings.Join(strings.Fields(fields[i+1]), " "))
+	}
+	return files, nil
 }

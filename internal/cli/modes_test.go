@@ -92,8 +92,6 @@ func TestMaxSkipsVerificationThroughLanding(t *testing.T) {
 				for _, key := range []string{"api", "ui"} {
 					sub := subByKey(t, task, key)
 					checkSkipped(sub.Phases, sub.CandidateCommit, "model_review", "acceptance")
-					run(t, repo, "merge", sub.ID)
-					run(t, repo, "worker", "--once")
 					task = taskNamed(t, snap(t, repo), "max task")
 					sub = subByKey(t, task, key)
 					checkSkipped(sub.Phases, sub.LandingCommit, "merge_acceptance")
@@ -101,8 +99,6 @@ func TestMaxSkipsVerificationThroughLanding(t *testing.T) {
 				checkSkipped(task.Phases, task.LandingCommit, "parent_check", "submitted_check")
 			} else {
 				checkSkipped(task.Phases, task.CandidateCommit, "model_review", "acceptance")
-				run(t, repo, "merge", task.ID)
-				run(t, repo, "worker", "--once")
 				task = taskNamed(t, snap(t, repo), "max task")
 				checkSkipped(task.Phases, task.LandingCommit, "merge_acceptance")
 			}
@@ -126,6 +122,25 @@ func TestApprovedPlanRechecksReworkedCandidate(t *testing.T) {
 	run(t, repo, "worker", "--once")
 	task := taskNamed(t, snap(t, repo), "fix candidate")
 	run(t, repo, "approve", task.ID)
+	run(t, repo, "worker", "--once")
+	task = taskNamed(t, snap(t, repo), "fix candidate")
+	in := openInput(t, snap(t, repo), task.ID)
+	if in.BlockedTransition != "rework_plan" || !strings.Contains(in.Evidence, "Rework plan") {
+		t.Fatalf("missing repair proposal: %+v", in)
+	}
+	run(t, repo, "revise", task.ID, "use a targeted fix")
+	run(t, repo, "worker", "--once")
+	if !strings.Contains(openInput(t, snap(t, repo), task.ID).Evidence, "targeted fix") {
+		t.Fatal("discussion was lost")
+	}
+	if cli.Run([]string{"--repo", repo, "retry", task.ID}) == 0 {
+		t.Fatal("retry bypassed an open repair plan")
+	}
+	run(t, repo, "approve", task.ID)
+	processing := snap(t, repo)
+	if taskNamed(t, processing, "fix candidate").NeedsInput || len(processing.Inputs) != 1 || processing.Inputs[0].WorkerActivity() != "Applying the approved rework plan" {
+		t.Fatal("approved repair still asks the user for input")
+	}
 	run(t, repo, "worker", "--once")
 	task = taskNamed(t, snap(t, repo), "fix candidate")
 	if task.Status != "merge_pending" {
@@ -166,5 +181,43 @@ func TestVibesSingleDeliverableUsesApprovedInstructionsAndChecks(t *testing.T) {
 	task = taskNamed(t, state, "guide")
 	if !strings.Contains(git(t, repo, "show", task.CandidateCommit+":.vibeq-change.md"), "include examples") || openInput(t, state, task.ID).Phase != "acceptance" {
 		t.Fatal(task)
+	}
+}
+
+func TestVibingPlansWithHistoryAndExhaustsRepairBudget(t *testing.T) {
+	repo := initRepo(t)
+	cfg := config.Default()
+	cfg.Commands.Plan = []string{"sh", "-ec", `request=$(cat); test -n "$request"; printf 'Inspect this revision and implement it. History: %s\n' "$VIBEQ_TASK_CONTEXT"`}
+	cfg.Commands.Work = []string{"sh", "-ec", `printf '%s\n' "$VIBEQ_PROMPT" > "$VIBEQ_TASK_ID"`}
+	cfg.Commands.Rework = []string{"sh", "-ec", `case "$VIBEQ_PLAN" in *"create sentinel"*) touch sentinel;; *) echo attempt >> repairs;; esac`}
+	cfg.RetryLimit = 2
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "--branch", "main", "earlier task")
+	run(t, repo, "worker", "--once")
+	run(t, repo, "submit", "--branch", "main", "--check", "test -f sentinel || { echo missing-sentinel; exit 1; }", "second task")
+	run(t, repo, "worker", "--once")
+	state := snap(t, repo)
+	task := taskNamed(t, state, "second task")
+	if got := git(t, repo, "show", task.CandidateCommit+":"+task.ID); !strings.Contains(got, "earlier task") || !strings.Contains(got, "Approved plan") {
+		t.Fatalf("missing approved plan/history: %s", got)
+	}
+	if got := git(t, repo, "show", task.CandidateCommit+":repairs"); got != "attempt\nattempt" {
+		t.Fatalf("repair attempts: %q", got)
+	}
+	in := openInput(t, state, task.ID)
+	if !strings.Contains(in.Summary, "missing-sentinel") || in.BlockedTransition != "rework_plan" {
+		t.Fatal(in)
+	}
+	run(t, repo, "revise", task.ID, "create sentinel")
+	run(t, repo, "worker", "--once")
+	if !taskNamed(t, snap(t, repo), "second task").NeedsInput {
+		t.Fatal("discussion was treated as approval")
+	}
+	run(t, repo, "approve", task.ID)
+	run(t, repo, "worker", "--once")
+	if taskNamed(t, snap(t, repo), "second task").Status != "complete" {
+		t.Fatal("approved repair failed to land")
 	}
 }

@@ -48,6 +48,7 @@ type Phase struct {
 }
 
 type Commands struct {
+	Plan       []string `json:"plan,omitempty"`
 	Work       []string `json:"work"`
 	Review     []string `json:"review"`
 	Acceptance []string `json:"acceptance"`

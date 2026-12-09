@@ -121,7 +121,7 @@ func Run(args []string) int {
 func submit(repo string, args []string) int {
 	fs := flag.NewFlagSet("submit", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	mode := fs.String("mode", config.Vibing, "vibes, vibing, or vibe-max")
+	mode := fs.String("mode", config.Vibing, "vibes, vibing, or vibe-maxing")
 	branch := fs.String("branch", "", "target branch")
 	check := fs.String("check", "", "acceptance command")
 	if err := fs.Parse(args); err != nil {
@@ -270,12 +270,12 @@ func retry(repo string, args []string) int {
 
 func schedule(repo string, args []string) int {
 	if len(args) == 0 || args[0] != "add" {
-		fmt.Fprintln(os.Stderr, "usage: vibeq schedule add [--mode vibes|vibing|vibe-max] [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>")
+		fmt.Fprintln(os.Stderr, "usage: vibeq schedule add [--mode vibes|vibing|vibe-maxing] [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>")
 		return 1
 	}
 	fs := flag.NewFlagSet("schedule add", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
-	mode := fs.String("mode", config.Vibing, "vibes, vibing, or vibe-max")
+	mode := fs.String("mode", config.Vibing, "vibes, vibing, or vibe-maxing")
 	branch := fs.String("branch", "", "target branch")
 	tz := fs.String("timezone", "UTC", "timezone")
 	missed := fs.String("missed", "skip", "missed-run policy")
@@ -378,12 +378,20 @@ func status(repo string, args []string) int {
 		fmt.Printf("%s  %-14s  %s  %s\n", task.ID, mark, task.TargetBranch, oneLine(task.Prompt))
 		for _, in := range snap.Inputs {
 			if in.ParentID == task.ID {
+				if activity := in.WorkerActivity(); activity != "" {
+					fmt.Println(" ", activity)
+					continue
+				}
 				fmt.Println(" ", in.Summary)
 				if in.Evidence != "" {
 					fmt.Println(in.Evidence)
 				}
-				if in.Phase == "plan" {
-					fmt.Printf("  vibeq approve %s or vibeq revise %s <changes>\n", task.ID, task.ID)
+				if in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
+					id := task.ID
+					if in.SubtaskID != "" {
+						id = in.SubtaskID
+					}
+					fmt.Printf("  vibeq approve %s or vibeq revise %s <changes>\n", id, id)
 				} else if in.IsCheckoutBlock() {
 					fmt.Println(" ", in.RecoveryHint())
 				} else {
@@ -505,13 +513,13 @@ const usage = `vibeq manages agent changes on a local git branch.
   vibeq version                      print the installed version and revision
   vibeq update [--check] [--channel stable|main]
   vibeq init                         discover the repo and write .vibeq/config.json
-  vibeq submit [--mode vibes|vibing|vibe-max] [--branch name] [--check cmd] <prompt>
+  vibeq submit [--mode vibes|vibing|vibe-maxing] [--branch name] [--check cmd] <prompt>
   vibeq worker [--once]              run phases and merges outside the TUI
   vibeq merge <task>                 ask the worker to land a verified task
-  vibeq approve <task>               approve a Vibes plan
-  vibeq revise <task> <changes>      request a revised Vibes plan
+  vibeq approve <task>               approve an implementation or repair plan
+  vibeq revise <task> <changes>      discuss changes to a proposed plan
   vibeq retry <task>                 resume a task that needs input
-  vibeq schedule add [--mode vibes|vibing|vibe-max] [--branch name] [--timezone name] [--missed skip] <prompt>
+  vibeq schedule add [--mode vibes|vibing|vibe-maxing] [--branch name] [--timezone name] [--missed skip] <prompt>
   vibeq status [--json]
 
 The TUI starts a worker in its own session. Closing the TUI leaves that worker running.

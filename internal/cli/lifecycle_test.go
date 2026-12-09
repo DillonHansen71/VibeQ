@@ -179,6 +179,12 @@ func exitIfChild() {
 
 func initRepo(t *testing.T) string {
 	t.Helper()
+	// Exercise the native planner command line without a model account.
+	bin, err := filepath.Abs("../testdata")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 	dir := t.TempDir()
 	git(t, dir, "init", "-b", "main")
 	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("readme\n"), 0o644); err != nil {

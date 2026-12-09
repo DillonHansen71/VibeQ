@@ -159,6 +159,11 @@ func loop(ctx context.Context, repo string, forever bool, stopWhenIdle func() bo
 }
 
 func tick(ctx context.Context, st *store.Store, repo string) (bool, error) {
+	if in, ok, err := st.NextRepair(); err != nil {
+		return false, err
+	} else if ok {
+		return true, processRepair(ctx, st, repo, in)
+	}
 	if err := resumeCheckoutMerges(st, repo); err != nil {
 		return false, err
 	}
@@ -339,15 +344,28 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 	if err != nil {
 		return err
 	}
-	if task.Mode == config.Vibes {
-		approved, err := st.PhasePassed(task.ID, "plan")
+	approved, err := st.ApprovedPlan(task.ID)
+	if err != nil {
+		return err
+	}
+	if approved == "" && task.CandidateCommit == "" {
+		// An upgraded task may already have dispatched work under the older
+		// checklist workflow. Its existing routing is no longer a draft.
+		started, err := st.PhasePassed(task.ID, "checklist")
 		if err != nil {
 			return err
 		}
-		if !approved {
-			return proposePlan(st, task, cfg, subs)
+		for _, sub := range subs {
+			if sub.Status != "queued" || sub.BaseCommit != "" {
+				started = true
+				break
+			}
+		}
+		if !started {
+			return proposePlan(ctx, repo, st, task, cfg, subs)
 		}
 	}
+	task.Plan = approved
 	if task.Mode == config.Vibing {
 		if err := saveChecklist(st, task, childlessConfig(task, cfg)); err != nil {
 			return err
@@ -389,7 +407,7 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		if err := st.SkipPhases(task.ID, "", task.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
 		}
-		return st.ReadyToMerge(task.ID, "", false)
+		return st.ReadyToMerge(task.ID, "", true)
 	}
 	reviewed, ok, err := st.PassedCommit(task.ID, "model_review")
 	if err != nil {
@@ -397,7 +415,7 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 	}
 	if !ok || reviewed != task.CandidateCommit {
 		if err := runReview(ctx, st, repo, task, cfg); err != nil {
-			return retryCandidate(ctx, st, repo, task, cfg, err)
+			return err
 		}
 	}
 	accepted, ok, err := st.PassedCommit(task.ID, "acceptance")
@@ -406,33 +424,10 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 	}
 	if !ok || accepted != task.CandidateCommit {
 		if err := runAcceptance(ctx, st, repo, task, cfg, paths.Worktree(repo, "work-"+task.ID), task.CandidateCommit, "acceptance"); err != nil {
-			return retryCandidate(ctx, st, repo, task, cfg, err)
+			return err
 		}
 	}
 	return st.ReadyToMerge(task.ID, "", cfg.AutoMerge)
-}
-
-// A failed candidate phase with retries left can dispatch the configured
-// rework command. The next tick verifies the resulting commit from the start.
-func retryCandidate(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, failure error) error {
-	if !errors.Is(failure, errRetry) {
-		return failure
-	}
-	if len(cfg.Commands.Rework) == 0 {
-		return nil
-	}
-	wt := paths.Worktree(repo, "work-"+task.ID)
-	if err := gitx.EnsureDetached(repo, wt, task.CandidateCommit); err != nil {
-		return err
-	}
-	if err := runUntil(ctx, func() error { return runParentRework(ctx, st, repo, task, cfg, wt) }); err != nil {
-		return err
-	}
-	head, err := gitx.Head(wt)
-	if err != nil {
-		return err
-	}
-	return st.SetCandidate(task.ID, head)
 }
 
 func runUntil(ctx context.Context, fn func() error) error {
@@ -505,7 +500,7 @@ func runWork(ctx context.Context, st *store.Store, repo string, task store.Paren
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, envFor(task, head))
+	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, workEnv(envFor(task, head), task.Prompt, task.Plan))
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", "", trim(out+"\n"+err.Error()), "", tokens)
 		return retryOrBlock(st, task.ID, "work", "work", "work command failed", trim(out+"\n"+err.Error()))
@@ -559,7 +554,7 @@ func runReview(ctx context.Context, st *store.Store, repo string, task store.Par
 	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Review, envFor(task, task.CandidateCommit))
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, trim(out+"\n"+err.Error()), hash, tokens)
-		return retryOrBlock(st, task.ID, "model_review", "model_review", "model review failed", trim(out+"\n"+err.Error()))
+		return validationFailed(st, task, "", "model_review", "model review failed", trim(out+"\n"+err.Error()))
 	}
 	dirty, err := gitx.Dirty(wt)
 	if err != nil {
@@ -567,7 +562,7 @@ func runReview(ctx context.Context, st *store.Store, repo string, task store.Par
 	}
 	if dirty {
 		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, "model review changed the worktree\n"+trim(out), hash, tokens)
-		return block(st, task.ID, "model_review", "model_review", "model review changed the worktree", trim(out))
+		return validationFailed(st, task, "", "model_review", "model review changed the worktree", trim(out))
 	}
 	return st.FinishPhase(phaseID, "passed", task.CandidateCommit, "reviewed "+task.CandidateCommit+"\n"+trim(out), hash, tokens)
 }
@@ -606,7 +601,7 @@ func runAcceptance(ctx context.Context, st *store.Store, repo string, task store
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
-		return retryOrBlock(st, task.ID, phase, phase, "acceptance check failed", evidence)
+		return validationFailed(st, task, "", phase, "acceptance check failed", evidence)
 	}
 	return st.FinishPhase(phaseID, "passed", commit, "passed "+commit+"\n"+trim(out), hash, tokens)
 }
@@ -690,9 +685,18 @@ func parseTokens(out string) *int {
 	return n
 }
 
+func workEnv(env []string, prompt, plan string) []string {
+	env = append(env, "VIBEQ_TASK_PROMPT="+prompt)
+	if plan != "" {
+		env = append(env, "VIBEQ_PROMPT="+prompt+"\n\nApproved plan\n"+plan)
+	}
+	return env
+}
+
 func envFor(task store.Parent, commit string) []string {
 	return []string{
 		"VIBEQ_PROMPT=" + task.Prompt,
+		"VIBEQ_PLAN=" + task.Plan,
 		"VIBEQ_MODE=" + task.Mode,
 		"VIBEQ_TASK_ID=" + task.ID,
 		"VIBEQ_BRANCH=" + task.TargetBranch,

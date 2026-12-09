@@ -85,7 +85,7 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 		if err := st.SkipPhases(task.ID, sub.ID, sub.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
 		}
-		return st.ReadyToMerge(task.ID, sub.ID, false)
+		return st.ReadyToMerge(task.ID, sub.ID, true)
 	}
 	reviewed, ok, err := st.PassedCommitSub(sub.ID, "model_review")
 	if err != nil {
@@ -93,7 +93,7 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 	}
 	if !ok || reviewed != sub.CandidateCommit {
 		if err := runSubtaskReview(ctx, st, repo, task, workCfg, sub); err != nil {
-			return retrySubtaskCandidate(st, sub, cfg, err)
+			return err
 		}
 	}
 	accepted, ok, err := st.PassedCommitSub(sub.ID, "acceptance")
@@ -102,20 +102,10 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 	}
 	if !ok || accepted != sub.CandidateCommit {
 		if err := runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, paths.Worktree(repo, "work-"+sub.ID), sub.CandidateCommit, "acceptance"); err != nil {
-			return retrySubtaskCandidate(st, sub, cfg, err)
+			return err
 		}
 	}
 	return st.ReadyToMerge(task.ID, sub.ID, cfg.AutoMerge)
-}
-
-func retrySubtaskCandidate(st *store.Store, sub store.Subtask, cfg config.Config, failure error) error {
-	if !errors.Is(failure, errRetry) {
-		return failure
-	}
-	if len(cfg.Commands.Rework) == 0 {
-		return nil
-	}
-	return st.SetSubtaskStatus(sub.ID, "rework")
 }
 
 func advanceSubtaskMerge(ctx context.Context, st *store.Store, repo string, task store.Parent, sub store.Subtask) error {
@@ -284,7 +274,7 @@ func runSubtaskWork(ctx context.Context, st *store.Store, repo string, task stor
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, subEnv(task, sub, head))
+	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, workEnv(subEnv(task, sub, head), sub.Prompt, task.Plan))
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
@@ -340,7 +330,7 @@ func runSubtaskReview(ctx context.Context, st *store.Store, repo string, task st
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, evidence, hash, tokens)
-		return retryOrBlockSub(st, sub, "model_review", "model review failed", evidence)
+		return validationFailed(st, task, sub.ID, "model_review", "model review failed", evidence)
 	}
 	dirty, err := gitx.Dirty(wt)
 	if err != nil {
@@ -348,7 +338,7 @@ func runSubtaskReview(ctx context.Context, st *store.Store, repo string, task st
 	}
 	if dirty {
 		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, "model review changed the worktree\n"+trim(out), hash, tokens)
-		return blockSub(st, sub, "model_review", "model_review", "model review changed the worktree", trim(out))
+		return validationFailed(st, task, sub.ID, "model_review", "model review changed the worktree", trim(out))
 	}
 	return st.FinishPhase(phaseID, "passed", sub.CandidateCommit, "reviewed "+sub.CandidateCommit+"\n"+trim(out), hash, tokens)
 }
@@ -387,7 +377,7 @@ func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, tas
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
-		return retryOrBlockSub(st, sub, phase, "acceptance check failed", evidence)
+		return validationFailed(st, task, sub.ID, phase, "acceptance check failed", evidence)
 	}
 	return st.FinishPhase(phaseID, "passed", commit, "passed "+commit+"\n"+trim(out), hash, tokens)
 }
@@ -502,12 +492,15 @@ func runParentCriterion(ctx context.Context, st *store.Store, repo string, task 
 	}
 	evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", landing, out, err.Error()))
 	_ = st.FinishPhase(phaseID, "failed", landing, evidence, hash, tokens)
+	if phase == "parent_check" && task.Mode == config.Vibes {
+		return validationFailed(st, task, sub.ID, phase, "parent check failed", evidence)
+	}
 	if phase == "submitted_check" {
-		return blockSub(st, sub, phase, phase, "submitted acceptance check failed", evidence)
+		return validationFailed(st, task, sub.ID, phase, "submitted acceptance check failed", evidence)
 	}
 	key := fixKeyFrom(out)
 	if key == "" {
-		return blockSub(st, sub, "parent_check", "parent_check", "parent check failed", evidence)
+		return validationFailed(st, task, sub.ID, "parent_check", "parent check failed", evidence)
 	}
 	n, err := st.CountCorrective(task.ID)
 	if err != nil {
@@ -516,21 +509,17 @@ func runParentCriterion(ctx context.Context, st *store.Store, repo string, task 
 	// Count is taken before insert. A limit of 0 matches phase retries: the first
 	// failure already exceeds the allowance, so no corrective is created.
 	if n >= retryLimit(st, task.ID) {
-		return blockSub(st, sub, "parent_check", "parent_check", "corrective retry limit exhausted", evidence)
+		return validationFailed(st, task, sub.ID, "parent_check", "corrective retry limit exhausted", evidence)
 	}
 	if key == sub.Key {
-		log.Printf("parent check sends %s through rework", sub.ID)
-		if err := st.SetSubtaskStatus(sub.ID, "rework"); err != nil {
-			return err
-		}
-		return errBlocked
+		return validationFailed(st, task, sub.ID, phase, "parent check failed", evidence)
 	}
 	origin, err := st.SubtaskByKey(task.ID, key)
 	if err != nil {
-		return blockSub(st, sub, "parent_check", "parent_check", "parent check named an unknown subtask", evidence+"\n"+key)
+		return validationFailed(st, task, sub.ID, "parent_check", "parent check named an unknown subtask", evidence+"\n"+key)
 	}
 	if origin.Status != "complete" {
-		return blockSub(st, sub, "parent_check", "parent_check", "parent check named a subtask that has not landed", evidence)
+		return validationFailed(st, task, sub.ID, "parent_check", "parent check named a subtask that has not landed", evidence)
 	}
 	if _, exists, err := st.OpenCorrective(task.ID, key); err != nil {
 		return err
@@ -647,6 +636,7 @@ func blockSub(st *store.Store, sub store.Subtask, phase, transition, summary, ev
 func subEnv(task store.Parent, sub store.Subtask, commit string) []string {
 	return []string{
 		"VIBEQ_PROMPT=" + sub.Prompt,
+		"VIBEQ_PLAN=" + task.Plan,
 		"VIBEQ_MODE=" + task.Mode,
 		"VIBEQ_TASK_ID=" + sub.ID,
 		"VIBEQ_PARENT_ID=" + task.ID,

@@ -9,6 +9,7 @@ import (
 
 	"vibeq/internal/config"
 	"vibeq/internal/engine"
+	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 )
 
@@ -303,7 +304,7 @@ func TestFailingAcceptance(t *testing.T) {
 		t.Fatalf("failed acceptance landed the file: %q", tree)
 	}
 	in := openInput(t, got, task.ID)
-	if in.Summary != "acceptance check failed" || !strings.Contains(in.Evidence, task.CandidateCommit) {
+	if !strings.HasPrefix(in.Summary, "acceptance check failed") || !strings.Contains(in.Evidence, task.CandidateCommit) {
 		t.Fatalf("input = %+v", in)
 	}
 	prove(t, "failed acceptance does not land")
@@ -354,5 +355,24 @@ func TestConfigSnapshotHeld(t *testing.T) {
 	tip := git(t, repo, "rev-parse", "refs/heads/main")
 	if git(t, repo, "show", tip+":marker.txt") != "from-snapshot" {
 		t.Fatal("landed tree does not contain the snapshot output")
+	}
+}
+
+func TestReusingPrivateWorktreePreservesAttachedBranch(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "switch", "main")
+	base := git(t, repo, "rev-parse", "HEAD")
+	dir := paths.Worktree(repo, "reuse")
+	if err := gitx.EnsureDetached(repo, dir, base); err != nil {
+		t.Fatal(err)
+	}
+	git(t, dir, "switch", "-c", "harness-work")
+	git(t, dir, "commit", "--allow-empty", "-m", "independent work")
+	tip := git(t, dir, "rev-parse", "HEAD")
+	if err := gitx.EnsureDetached(repo, dir, base); err != nil {
+		t.Fatal(err)
+	}
+	if git(t, repo, "rev-parse", "harness-work") != tip || git(t, dir, "rev-parse", "--abbrev-ref", "HEAD") != "HEAD" || git(t, repo, "branch", "--show-current") != "main" {
+		t.Fatal("reusing a worktree changed a named branch or the user's checkout")
 	}
 }

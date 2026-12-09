@@ -17,7 +17,7 @@ Submission checks that the branch exists and reads `refs/heads/<branch>`. The wo
 
 The CLI prints the task id. The TUI flashes `queued <id>`. The parent is childless at this moment. Routing, which may add subtasks, happens on the worker.
 
-Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes router receives recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. Vibing dispatches automatically with a checklist. Vibe MAX dispatches automatically and records verification as skipped on the candidate and landing, including the final parent check.
+Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes and Vibing routers receive recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. All planners receive recent branch history and operate in a private checkout. An accepted plan reaches work through `VIBEQ_PLAN` and `VIBEQ_PROMPT`. Vibing accepts the plan automatically and saves a checklist. Vibe Maxing also accepts its plan automatically, requests the merge itself, and records verification as skipped on the candidate and landing, including the final parent check.
 
 A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. After completion the worker waits for a later due time.
 
@@ -31,7 +31,7 @@ Source: [`diagrams/childless-sequence.d2`](diagrams/childless-sequence.d2).
 
 The worktree is `.vibeq/worktrees/work-<id>`, detached at the snapshotted base. The work command runs there with `VIBEQ_PROMPT`, `VIBEQ_TASK_ID`, `VIBEQ_BRANCH`, `VIBEQ_BASE`, and `VIBEQ_COMMIT`. A dirty tree is committed. A clean tree that is still the base fails the work phase with `harness made no changes`.
 
-Model review is `commands.review` in that worktree, recorded as phase `model_review`. If review leaves the worktree dirty, the task needs input with the summary `model review changed the worktree`. Acceptance is `commands.acceptance`, or the `--check` command stored on the task. A passing result is reused only when the commit id and the criteria hash both match.
+Model review is `commands.review` in that worktree, recorded as phase `model_review`. If review leaves the worktree dirty, validation fails with the summary `model review changed the worktree`. Vibes asks you to approve or discuss a repair plan. Vibing applies repairs automatically up to `retry_limit` before asking for guidance. Acceptance is `commands.acceptance`, or the `--check` command stored on the task. A passing result is reused only when the commit id and the criteria hash both match.
 
 The candidate is the final worktree commit. A harness can create several commits from the recorded base. The landing commit is a separate step, taken when the merge is dispatched.
 
@@ -68,7 +68,7 @@ The route command runs in the project directory with the parent prompt and recor
 
 Each deliverable needs a `key` and a `prompt`. `profile` selects an entry in `profiles` (or the top-level `profile` when the name matches). An unknown profile name is stored with harness `command`. `check` becomes that subtask's acceptance command (`sh -c`). `depends_on` lists keys that must land on the target first. `parent_check` is the command run on the landing of the last required subtask.
 
-Zero or one deliverable stays a childless parent. One deliverable may store its profile name on the parent. In Vibes mode its instructions, deliverable check, and parent check appear in the proposal. Approval binds those instructions and checks to the childless task. For both a childless task and a subtask, the assigned profile’s work command overrides the project work command when present.
+Zero or one deliverable stays a childless parent. One deliverable may store its profile name on the parent. Vibes and Vibing include its instructions, deliverable check, and parent check in the plan. Approval by the user or by the mode binds them to the childless task. For both a childless task and a subtask, the assigned profile’s work command overrides the project work command when present.
 
 Two or more deliverables are inserted in one transaction: subtask rows, dependencies, and the parent check. The parent is marked routed in that same transaction. A later tick reads those rows. Routing does not run again, including after the worker is interrupted once the rows exist.
 
@@ -82,7 +82,7 @@ A dependency is satisfied when the earlier subtask has status `complete`, which 
 
 For each child, the worker runs the selected profile's work command, falling back to `commands.work`. Review uses `commands.review`. The child enters `merge_pending` when review and acceptance pass for its current candidate. While a dependency or approval is pending, the worker can pick another parent with runnable work.
 
-**Manual merge approval.** Validated children land automatically by default. For Vibe MAX or tasks submitted with `auto_merge: false`, approve one deliverable at a time. In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
+**Manual merge approval.** Validated children land automatically by default. For Vibes or Vibing tasks submitted with `auto_merge: false`, approve one deliverable at a time. In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
 
 ### Which checks run?
 
@@ -96,27 +96,25 @@ Passing evidence can be reused for the same phase, commit, and criteria hash. On
 
 ### Correct a failed router check
 
-A failing router `parent_check` can print `VIBEQ_FIX=<key>` to identify the child that needs repair. The worker compares the number of corrective children already created with `retry_limit` before acting on the key. The default limit is one. A limit of zero sends the first failure to the user.
+Vibes asks for guidance as soon as a router check fails. Vibing can use a failing `parent_check`’s `VIBEQ_FIX=<key>` output to repair a previously landed child. When the key identifies a completed child and a corrective attempt is available, VibeQ holds the unmerged child and creates a required corrective with the original profile, harness, and check. It reuses an unfinished corrective for the same key.
 
-- No `VIBEQ_FIX` line needs input with the summary `parent check failed`.
-- A count already at the limit needs input with `corrective retry limit exhausted`. No corrective row is added, including when the key names the subtask being merged.
-- A key equal to the subtask being merged sets that subtask to `rework` and does not land it. On the rework status an empty `commands.rework` falls back to the subtask's work command (`profile.work` when the profile has one).
-- A key of an already-complete subtask inserts one required corrective, `key-fix`, unless an unfinished corrective for that key already exists. The corrective copies the original profile, harness, and check. Its deliverable is `corrective for <key>`. The unmerged subtask is held in `merge pending`.
-- An unknown key needs input with `parent check named an unknown subtask`. A key that has not landed needs input with `parent check named a subtask that has not landed`.
+When the failing check names the current child, omits a key, or names an unavailable child, the worker plans a repair for the affected candidate. After Vibing exhausts its budget, the next rework plan waits for your approval.
 
 The parent becomes `complete` after every required child has landed and the applicable final checks have passed. A held subtask is released, and its merge is requested again, once every corrective is complete.
+
+Validation failures in Vibes open a repair proposal immediately. Vibing can plan, execute, and validate repairs automatically up to its configured limit. In task details, approve or discuss the pending proposal. An approved repair updates the affected candidate and runs it through verification and landing again. A generic retry cannot approve a plan.
 
 A child that needs input sets the parent's needs-input flag, so `status` shows the parent id as `needs input`. Another child that is still runnable keeps running. `vibeq retry <parent id>` clears the open requests and resumes each child that was waiting: `merge pending` children are asked to merge again, and the others return to `running`.
 
 ## Landing
 
-You merge from the CLI or with `m`. That only sets a flag. The worker performs the landing.
+The worker merges automatically by default. With manual merge approval enabled for Vibes or Vibing, use the CLI or press `m` to request delivery.
 
 ![The branch queue, checkout check, conflict policy, and compare-and-swap that land one commit.](diagrams/landing.svg)
 
 Source: [`diagrams/landing.d2`](diagrams/landing.d2).
 
-The chart is the parent merge. A subtask merge uses the same checkout check, cherry-pick, conflict policy, acceptance command, and compare-and-swap. The upstream fast-forward runs on the parent merge only. The manual-approval examples also apply to Vibe MAX.
+The chart is the parent merge. A subtask merge uses the same checkout check, cherry-pick, conflict policy, acceptance command, and compare-and-swap. The upstream fast-forward runs on the parent merge only.
 
 The queue is one lock per target branch, held from preparation through the ref update, acceptance included. A rebuild loops in that same pass. After six attempts the task needs input with the summary `target branch kept moving`.
 

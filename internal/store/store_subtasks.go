@@ -318,12 +318,7 @@ func (s *Store) RearmSubtaskMerge(id string) error {
 	return err
 }
 
-func (s *Store) resolveSubtaskRetry(id string) error {
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
+func resolveSubtaskRetry(tx *sql.Tx, id string) error {
 	var n int
 	if err := tx.QueryRow(`SELECT COUNT(*) FROM input_requests WHERE subtask_id = ? AND status = 'open'`, id).Scan(&n); err != nil {
 		return err
