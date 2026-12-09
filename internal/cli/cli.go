@@ -53,12 +53,22 @@ func Run(args []string) int {
 			fmt.Fprint(os.Stderr, usage)
 			return 1
 		}
-		return runTUI(repo)
+		return runTUI(repo, false)
 	}
 	switch rest[0] {
 	case "help", "-h", "--help":
 		fmt.Fprint(os.Stdout, usage)
 		return 0
+	case "setup":
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 1
+		}
+		if len(rest) != 1 || !term.IsTerminal(int(os.Stdin.Fd())) {
+			fmt.Fprintln(os.Stderr, "Open vibeq setup in a terminal to choose your assistants.")
+			return 1
+		}
+		return runTUI(repo, true)
 	case "init":
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
@@ -68,7 +78,7 @@ func Run(args []string) int {
 			fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
 			return 1
 		}
-		fmt.Printf("initialized %s\n", paths.Dir(repo))
+		fmt.Printf("initialized %s · open vibeq setup to choose your assistants\n", paths.Dir(repo))
 		return 0
 	case "submit":
 		if err != nil {
@@ -408,13 +418,16 @@ func status(repo string, args []string) int {
 	return 0
 }
 
-func runTUI(repo string) int {
+func runTUI(repo string, setup bool) int {
 	if err := config.Ensure(repo); err != nil {
 		fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
 		return 1
 	}
 	startWorker(repo)
 	model := tui.New(repo)
+	if setup || config.NeedsSetup(repo) {
+		model.OpenSetup()
+	}
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
@@ -510,6 +523,7 @@ func oneLine(s string) string {
 const usage = `vibeq manages agent changes on a local git branch.
 
   vibeq                              open the TUI
+  vibeq setup                        choose assistants, models, and effort
   vibeq version                      print the installed version and revision
   vibeq update [--check] [--channel stable|main]
   vibeq init                         discover the repo and write .vibeq/config.json
@@ -523,6 +537,6 @@ const usage = `vibeq manages agent changes on a local git branch.
   vibeq status [--json]
 
 The TUI starts a worker in its own session. Closing the TUI leaves that worker running.
-Edit commands.work in .vibeq/config.json to call your harness.
+Use /setup to choose which assistant does each job.
 Acceptance checks are deterministic commands. Set one with --check or /check.
 `

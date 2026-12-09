@@ -14,6 +14,7 @@ import (
 
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
+	Team           Team             `json:"team,omitempty"`
 	AutoMerge      bool             `json:"auto_merge"`
 	Profile        Profile          `json:"profile"`
 	Profiles       []Profile        `json:"profiles,omitempty"`
@@ -92,14 +93,22 @@ func Load(repo string) (Config, error) {
 	cfg := Default()
 	b, err := os.ReadFile(paths.Config(repo))
 	if errors.Is(err, os.ErrNotExist) {
-		cfg.Discovered = Discover()
-		if err := Save(repo, cfg); err != nil {
+		if err := writeSettings(paths.Config(repo), []byte("{}\n"), true); err != nil && !errors.Is(err, os.ErrExist) {
 			return Config{}, err
 		}
-		return cfg, nil
+		b, err = os.ReadFile(paths.Config(repo))
 	}
 	if err != nil {
 		return Config{}, err
+	}
+	// Guided projects have a basic Git check even without a project test
+	// command. Explicit acceptance commands still win during decoding.
+	var settings struct{ Team *Team }
+	if err := json.Unmarshal(b, &settings); err != nil {
+		return Config{}, fmt.Errorf("config: %w", err)
+	}
+	if settings.Team != nil {
+		cfg.Commands.Acceptance = []string{"sh", "-c", `git diff --check "$VIBEQ_BASE" "$VIBEQ_COMMIT"`}
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
@@ -123,7 +132,34 @@ func Save(repo string, cfg Config) error {
 		return err
 	}
 	b = append(b, '\n')
-	return os.WriteFile(paths.Config(repo), b, 0o644)
+	return writeSettings(paths.Config(repo), b, false)
+}
+
+// Publish a complete file so a concurrent submit always sees valid settings.
+// Initializers use an exclusive link so they cannot replace a saved setup.
+func writeSettings(path string, data []byte, createOnly bool) error {
+	f, err := os.CreateTemp(filepath.Dir(path), ".settings-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	if info, statErr := os.Stat(path); statErr == nil {
+		err = f.Chmod(info.Mode().Perm())
+	}
+	if err == nil {
+		_, err = f.Write(data)
+	}
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if createOnly {
+		return os.Link(f.Name(), path)
+	}
+	return os.Rename(f.Name(), path)
 }
 
 func Parse(raw string) (Config, error) {

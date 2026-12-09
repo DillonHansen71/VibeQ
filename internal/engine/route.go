@@ -26,6 +26,9 @@ type routeDeliverable struct {
 // routeTask persists the routing result before any subtask harness starts.
 // One deliverable stays a childless parent. Several deliverables become subtasks.
 func routeTask(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
+	if _, ok := cfg.Team["frontend"]; ok && config.FrontendRequest(task.Prompt) {
+		return st.MarkRouted(task.ID, "frontend")
+	}
 	if len(cfg.Commands.Route) == 0 {
 		return st.MarkRouted(task.ID, cfg.Profile.Name)
 	}

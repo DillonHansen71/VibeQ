@@ -8,11 +8,13 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
+
+	"vibeq/internal/config"
 )
 
 // Codex exposes its native Plan mode through the app-server turn protocol.
 // The completed plan item is the proposal shown to the user.
-func codexPlan(ctx context.Context, dir, prompt string) (string, error) {
+func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "codex", "app-server")
@@ -90,6 +92,12 @@ func codexPlan(ctx context.Context, dir, prompt string) (string, error) {
 				err = request(2, "thread/start", object{"cwd": dir, "sandbox": "read-only", "approvalPolicy": "never", "ephemeral": true})
 			}
 		case string(msg.ID) == "2":
+			if assignment.Model != "" {
+				msg.Result.Model = assignment.Model
+			}
+			if assignment.Effort != "" {
+				msg.Result.ReasoningEffort = &assignment.Effort
+			}
 			settings := object{"model": msg.Result.Model, "reasoning_effort": msg.Result.ReasoningEffort, "developer_instructions": nil}
 			err = request(3, "turn/start", object{
 				"threadId":          msg.Result.Thread.ID,

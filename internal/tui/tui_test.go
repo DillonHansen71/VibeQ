@@ -424,3 +424,70 @@ func TestTaskDetailShowsChangesAndSupportsFollowup(t *testing.T) {
 		t.Fatalf("invalid follow-up: %+v", tasks)
 	}
 }
+
+func TestGuidedSetupChooseFrontendAndCancel(t *testing.T) {
+	repo := initRepo(t)
+	cfgPath := paths.Config(repo)
+	if err := os.WriteFile(cfgPath, []byte(`{"auto_merge":false,"commands":{"acceptance":["test","-s","README.md"]},"custom_note":"keep"}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	m := tui.New(repo)
+	submit(&m, "/setup")
+	if !strings.Contains(m.View(), "Choose your assistants") {
+		t.Fatal(m.View())
+	}
+	press(&m, tea.KeyDown) // Design
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyUp) // From inherited to Claude
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyDown) // Sonnet
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyUp) // High
+	press(&m, tea.KeyEnter)
+	if !strings.Contains(m.View(), "Claude · sonnet · high") {
+		t.Fatal(m.View())
+	}
+	for range 4 {
+		press(&m, tea.KeyDown)
+	}
+	press(&m, tea.KeyEnter)
+	cfg, err := config.Load(repo)
+	if err != nil || cfg.Team["frontend"] != (config.Assistant{Assistant: "claude", Model: "sonnet", Effort: "high"}) || cfg.AutoMerge || strings.Join(cfg.Commands.Acceptance, " ") != "test -s README.md" {
+		t.Fatalf("saved settings: %+v %v", cfg, err)
+	}
+	saved, err := os.ReadFile(cfgPath)
+	if err != nil || !strings.Contains(string(saved), "custom_note") {
+		t.Fatalf("lost advanced setting: %s %v", saved, err)
+	}
+	submit(&m, "/setup")
+	press(&m, tea.KeyDown)
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyDown) // Inherit general
+	press(&m, tea.KeyEnter)
+	press(&m, tea.KeyEsc) // Discard
+	after, err := os.ReadFile(cfgPath)
+	if err != nil || string(after) != string(saved) {
+		t.Fatalf("cancel changed settings: %s %v", after, err)
+	}
+}
+
+func TestFirstTaskOpensSetupAndKeepsDraft(t *testing.T) {
+	repo := initRepo(t)
+	if err := os.WriteFile(paths.Config(repo), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := tui.New(repo)
+	submit(&m, "Change the title")
+	if !strings.Contains(m.View(), "Choose your assistants") {
+		t.Fatal(m.View())
+	}
+	press(&m, tea.KeyEsc)
+	if !strings.Contains(m.View(), "Change the title") || len(state(t, repo).Tasks) != 0 {
+		t.Fatal(m.View())
+	}
+}

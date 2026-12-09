@@ -75,6 +75,9 @@ func Submit(repo, branch, prompt, check, mode string) (string, error) {
 		return "", err
 	}
 	check = strings.TrimSpace(check)
+	if err := cfg.ApplyTeam(); err != nil {
+		return "", err
+	}
 	if len(cfg.Commands.Work) == 0 {
 		return "", fmt.Errorf("config commands.work is required")
 	}

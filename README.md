@@ -1,6 +1,14 @@
 # vibeQ
 
-vibeQ is a terminal UI and CLI for turning a prompt into a change on a local Git branch. A worker plans and implements the change in private worktrees. The mode controls when you review a plan, how the worker handles failed checks, and when it merges. A prompt routed into several deliverables has one merge per subtask.
+VibeQ helps you describe a change, choose an AI assistant to make it, and review the result in your project.
+
+## Set up your project
+
+1. Open `vibeq` in your project. On first launch, choose your assistants. To change your choices later, type **/setup**.
+2. Choose **General work**, pick Claude or Codex, and keep the default model and effort if you’re unsure. You’ll need the assistant installed and signed in on this computer.
+3. Want Claude to handle the look of your app? Choose **Design and frontend → Claude**, then **Save settings**. Try **Design: Make the navigation easier to use on a phone.**
+
+You can also choose separate assistants for planning, reviewing, and fixing a change. [Choose your assistants](docs/work-profiles.md)
 
 ## Choose how carefully VibeQ works
 
@@ -32,33 +40,6 @@ The interactive TUI checks the VibeQ GitHub repository in the background on star
 | `vibeq update --channel main` | Install the current GitHub `main` commit and follow that channel. Use `--channel stable` to switch back to tagged releases. Both accept `--check`. |
 
 The default channel is **stable**. Reopen the TUI after an update. Workers running a version with the updater reload the replacement binary when their queues become idle. For the first upgrade from an older version, stop any old workers when idle and reopen the TUI. Older binaries need a one-time source install to acquire the update command.
-
-### Publish a version on GitHub
-
-Commit and push the version you want to distribute to `DillonHansen71/VibeQ`, then push a new stable Git tag pointing to that commit. For example, from the reviewed first release commit:
-
-```bash
-git tag -a v0.1.0 -m "VibeQ v0.1.0"
-git push origin v0.1.0
-```
-
-Stable clients select the highest published `vMAJOR.MINOR.PATCH` tag by numeric version. Publish a new tag for each release. Prerelease tags are ignored. The Git tag and its commit provide the version information, so GitHub Releases, binary assets, a version file, and changes to the Go module path are optional. With no stable tags, the stable check reports that there are no releases. The main channel follows commits pushed to `main`.
-
-## Try it with the default harness
-
-From the vibeQ source checkout, use Git and Go 1.26.10. This example requires a signed-in planning harness or a configured `commands.plan`. It assumes an initial Git commit, the default configuration, a fresh branch name, and no worker already running. It creates a target branch without switching your checkout to it.
-
-```bash
-go build -o vibeq ./cmd/vibeq
-./vibeq init
-git branch vibeq-demo
-./vibeq submit --branch vibeq-demo --check 'test -s .vibeq-change.md' 'Add a short change note'
-./vibeq worker --once
-./vibeq status
-git show vibeq-demo:.vibeq-change.md
-```
-
-The default work command writes the prompt and accepted plan into `.vibeq-change.md`, and the worker commits it. The worker verifies and lands the task in one run. The final Git command shows the committed note. Replace `commands.work` in `.vibeq/config.json` to run your own harness. Set `commands.review` and `commands.acceptance` to your review and test commands. Both default to `true`.
 
 ## Use the TUI
 
@@ -95,6 +76,7 @@ Use `./vibeq --repo /path/to/project <command>` to select another repository. Fr
 
 | Command | Effect |
 | --- | --- |
+| `setup` | Choose assistants, models, and effort in a guided screen. |
 | `init` | Create the project configuration and local state directories. |
 | `submit [--mode mode] [--branch name] [--check cmd] <prompt>` | Queue a parent and print its ID. Save the target tip, config snapshot, and optional acceptance override. |
 | `worker [--once]` | Run the queue. With `--once`, process currently runnable work and exit. One worker holds the lock per project. |
@@ -106,35 +88,9 @@ Use `./vibeq --repo /path/to/project <command>` to select another repository. Fr
 
 A schedule keeps one active parent while that parent is queued, running, or awaiting merge. Completing an occurrence consumes its due time. A later occurrence needs a later due time. The timezone and missed-run fields are stored as metadata. The current CLI offers no interval or calendar expression.
 
-## Configure the worker
+## Advanced project settings
 
-To send frontend work to Claude and general work to Codex, configure a router and give the frontend profile its own work command. The setup guide includes a complete configuration, a router, a review script, and the settings that control model and effort for each phase. [Set up work profiles and phase commands](docs/work-profiles.md)
-
-Commands are argument arrays. Use `["sh", "-c", "..."]` for shell expressions. Settings are snapshotted when each task is submitted, so editing the file affects future tasks. This example keeps the demo work command and gives new tasks a file check by default.
-
-```json
-{
-  "commands": {
-    "work": ["sh", "-c", "printf '%s\\n' \"$VIBEQ_PROMPT\" > .vibeq-change.md"],
-    "review": ["true"],
-    "acceptance": ["test", "-s", ".vibeq-change.md"]
-  }
-}
-```
-
-| Setting | Use |
-| --- | --- |
-| `phases.planning.harness`, `commands.plan` | Select the planning harness, or supply a planner command that reads the request from stdin and prints its proposal to stdout. The worker runs it in a private checkout of the task revision. |
-| `commands.route`, `profiles[].work` | Split a prompt into deliverables and choose work commands by profile. Discovery lists installed harnesses. Configure the executable in the command array to run one. |
-| `auto_merge` | Defaults to `true`. Set to `false` before submission to approve validated merges manually. Tasks submitted by an older worker retain their original approval behavior. |
-| `retry_limit` | Vibing’s automatic repair budget per affected task or child. The default is one. It also limits retries of failed work commands. |
-| `conflict_policy`, `commands.rework` | The default `needs_input` pauses on a merge conflict. `commands.rework` executes approved repairs and falls back to the assigned work command when unset. The `rework` conflict policy also enables configured conflict repair in manual-merge workflows and Vibe Maxing. |
-| `remote.url`, `remote.base`, `remote.upstream` | Opt into fetching an upstream base and fast-forwarding an available target during a childless parent merge. |
-| `remote.push`, `remote.pr` | With a configured URL, push the target branch or record PR metadata in SQLite. The PR option writes a local record. |
-
-Planning supports Codex (a read-only app-server session in native Plan mode), Claude and Grok (plan permission mode), and Cursor Agent (plan mode). Select one explicitly with `phases.planning.harness` if several are installed. Custom planners receive `VIBEQ_TASK_CONTEXT` and `VIBEQ_PLAN_REQUEST`.
-
-Work commands receive the accepted instructions in `VIBEQ_PLAN` and as part of `VIBEQ_PROMPT`. Use `VIBEQ_TASK_PROMPT` for the work prompt without the appended plan. Harness commands receive `VIBEQ_PROMPT`, `VIBEQ_TASK_ID`, `VIBEQ_BRANCH`, `VIBEQ_BASE`, and `VIBEQ_COMMIT`. Child commands also receive `VIBEQ_PARENT_ID` and `VIBEQ_PROFILE`. A work or rework command can print `VIBEQ_SUMMARY=<one-line outcome>` to show its summary above the changed files in task details. A command can print `VIBEQ_TOKENS=N` to report token usage.
+Most people can use **/setup** for all assistant preferences. Projects with custom routing or test scripts can also use the [advanced command reference](docs/custom-commands.md).
 
 ## Local state and development
 
@@ -145,3 +101,14 @@ The project’s `.vibeq/` directory holds `config.json`, `vibeq.db`, private wor
 ![A submitted prompt becomes one or more reviewed candidates. Each approved change lands on the selected branch after the applicable checks pass.](docs/diagrams/overview.svg)
 
 For routing JSON, the scope of each acceptance check, merge recovery, and diagram sources, see [How a prompt becomes a commit](docs/prompt-flow.md).
+
+### Publish a version on GitHub
+
+Commit and push the version you want to distribute to `DillonHansen71/VibeQ`, then push a new stable Git tag pointing to that commit. For example, from the reviewed first release commit:
+
+```bash
+git tag -a v0.1.0 -m "VibeQ v0.1.0"
+git push origin v0.1.0
+```
+
+Stable clients select the highest published `vMAJOR.MINOR.PATCH` tag by numeric version. Publish a new tag for each release. Prerelease tags are ignored. The Git tag and its commit provide the version information, so GitHub Releases, binary assets, a version file, and changes to the Go module path are optional. With no stable tags, the stable check reports that there are no releases. The main channel follows commits pushed to `main`.

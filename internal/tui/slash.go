@@ -15,6 +15,7 @@ type suggestion struct {
 var commands = []suggestion{
 	{"/mode", "Choose a submission mode"},
 	{"/branch", "Choose a target branch"},
+	{"/setup", "Choose assistants for this project"},
 	{"/check", "Set or clear the next acceptance check"},
 	{"/help", "Show keyboard shortcuts"},
 	{"/quit", "Close help"},

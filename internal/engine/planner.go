@@ -35,6 +35,11 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 	defer cancel()
 	if len(argv) == 0 {
 		harness := cfg.Phases["planning"].Harness
+		var assignment config.Assistant
+		if cfg.Team != nil {
+			assignment = cfg.Team.For("planning")
+			harness = assignment.Assistant
+		}
 		if harness == "" || harness == "command" {
 			harness = findProfile(cfg, task.Profile).Harness
 		}
@@ -55,9 +60,10 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 		}
 		switch harness {
 		case "codex":
-			return codexPlan(ctx, dir, instruction)
+			return codexPlan(ctx, dir, instruction, assignment)
 		case "claude", "grok", "agent":
-			argv = []string{harness, "--permission-mode", "plan", "-p", instruction}
+			argv = append([]string{harness, "--permission-mode", "plan"}, assignment.Options()...)
+			argv = append(argv, "-p", instruction)
 		case "cursor-agent":
 			argv = []string{harness, "--mode", "plan", "-p", instruction}
 		default:

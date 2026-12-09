@@ -29,6 +29,7 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
+	setup         *setupEditor
 	repo          string
 	branch        string
 	branches      []string
@@ -96,6 +97,17 @@ func (m Model) schedule() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case catalogMsg:
+		if s := m.setup; s != nil && s == msg.editor {
+			if s.page == modelPage && s.draft.Assistant == "codex" {
+				selected := s.options()[s.cursor]
+				s.codexModels = msg.names
+				s.selectPage(modelPage, selected)
+			} else {
+				s.codexModels = msg.names
+			}
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
@@ -111,6 +123,14 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, m.schedule()
 	case tea.KeyMsg:
 		return m.onKey(msg)
+	}
+	if m.setup != nil {
+		if m.setup.page == customModelPage {
+			var cmd tea.Cmd
+			m.setup.custom, cmd = m.setup.custom.Update(msg)
+			return m, cmd
+		}
+		return m, nil
 	}
 	if m.revisionID != "" {
 		var cmd tea.Cmd
@@ -128,6 +148,9 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
+	}
+	if m.setup != nil {
+		return m.setupKey(msg)
 	}
 	if m.detail {
 		return m.onDetailKey(msg)
@@ -364,6 +387,13 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.prompt.SetValue("")
 		return m, nil
 	}
+	if config.NeedsSetup(m.repo) {
+		m.OpenSetup()
+		if m.setup != nil {
+			m.setup.message = "Save your assistant settings, then submit your task."
+		}
+		return m, nil
+	}
 	id, err := engine.Submit(m.repo, m.branch, text, m.check, m.mode)
 	if err != nil {
 		m.flash = err.Error()
@@ -383,6 +413,8 @@ func (m *Model) applySlash(text string) {
 		arg = strings.TrimSpace(fields[1])
 	}
 	switch fields[0] {
+	case "/setup":
+		m.OpenSetup()
 	case "/help", "/h":
 		m.help = !m.help
 	case "/mode":
@@ -565,6 +597,9 @@ func (m Model) taskByID(id string) (store.Task, bool) {
 }
 
 func (m Model) View() string {
+	if m.setup != nil {
+		return m.setup.view(m.width, m.height)
+	}
 	width := m.width
 	header := m.header(width)
 	if m.updateNotice != "" {
@@ -631,7 +666,7 @@ func (m Model) header(width int) string {
 
 func (m Model) listView(width, limit int) string {
 	if len(m.snap.Tasks) == 0 {
-		return mutedStyle.Render(trunc("No tasks yet. Write a prompt and press enter.", width))
+		return mutedStyle.Render(trunc("No tasks yet. Use /setup to choose assistants, or enter a task.", width))
 	}
 	var lines []string
 	selectedLine := 0
@@ -797,6 +832,7 @@ func (m Model) detailView(width, limit int) string {
 func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
+		" /setup            choose your assistants, models, and effort",
 		" /mode             choose Vibes, Vibing, or Vibe Maxing",
 		" /branch <name>    target branch for the next prompt",
 		" /check <command>  acceptance command for the next prompt",
