@@ -8,6 +8,7 @@ import (
 
 	"vibeq/internal/config"
 	"vibeq/internal/store"
+	"vibeq/internal/tasklog"
 )
 
 type routePlan struct {
@@ -40,7 +41,7 @@ func routeTask(ctx context.Context, st *store.Store, repo string, task store.Par
 		}
 		env = append(env, "VIBEQ_TASK_CONTEXT="+context)
 	}
-	out, _, err := execCmd(ctx, repo, cfg.Commands.Route, env)
+	out, _, err := execCmd(ctx, repo, cfg.Commands.Route, env, tasklog.Open(repo, task.ID, "Routing"))
 	if err != nil {
 		return fmt.Errorf("route: %v\n%s", err, trim(out))
 	}
@@ -140,7 +141,7 @@ func proposePlan(ctx context.Context, repo string, st *store.Store, task store.P
 	if err != nil {
 		return err
 	}
-	proposal, err := planWithHarness(ctx, st, repo, task, cfg, task.BaseCommit, plan.String()+"\n"+previous)
+	proposal, err := planWithHarness(ctx, st, repo, task, cfg, task.BaseCommit, plan.String()+"\n"+previous, tasklog.Open(repo, task.ID, "Planning"))
 	if err != nil {
 		return block(st, task.ID, "planning", "planning", "Could not generate a plan", err.Error())
 	}

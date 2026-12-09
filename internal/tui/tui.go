@@ -31,34 +31,37 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
-	frame         int
-	motion        bool
-	setup         *setupEditor
-	repo          string
-	branch        string
-	branches      []string
-	activity      bool
-	planChoice    string
-	summaryKey    string
-	changeSummary string
-	updateNotice  string
-	childID       string
-	check         string
-	mode          string
-	revision      textinput.Model
-	revisionID    string
-	focus         int
-	slashChoice   string
-	prompt        textinput.Model
-	snap          store.Snapshot
-	order         []string
-	cursor        int
-	detail        bool
-	scroll        int
-	help          bool
-	flash         string
-	width         int
-	height        int
+	frame                    int
+	motion                   bool
+	setup                    *setupEditor
+	repo                     string
+	branch                   string
+	branches                 []string
+	activity                 bool
+	outputID, output         string
+	outputFull, outputFrozen bool
+	outputBack               int
+	planChoice               string
+	summaryKey               string
+	changeSummary            string
+	updateNotice             string
+	childID                  string
+	check                    string
+	mode                     string
+	revision                 textinput.Model
+	revisionID               string
+	focus                    int
+	slashChoice              string
+	prompt                   textinput.Model
+	snap                     store.Snapshot
+	order                    []string
+	cursor                   int
+	detail                   bool
+	scroll                   int
+	help                     bool
+	flash                    string
+	width                    int
+	height                   int
 }
 
 func New(repo string) Model {
@@ -204,6 +207,10 @@ func (m *Model) openDetail() {
 	m.detail = true
 	m.planChoice = ""
 	m.activity = false
+	m.outputFull = false
+	m.outputFrozen = false
+	m.outputBack = 0
+	m.refreshOutput()
 	m.refreshSummary()
 	m.scroll = 0
 	m.childID = ""
@@ -237,6 +244,43 @@ func (m *Model) cycleReadyChild(dir int) {
 }
 
 func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.outputFull {
+		switch msg.String() {
+		case "esc", "q", "o":
+			m.outputFull, m.outputFrozen = false, false
+			m.outputBack = 0
+			m.refreshOutput()
+		case "k", "up", "pgup":
+			step := 1
+			if msg.String() == "pgup" {
+				step = max(1, m.height-7)
+			}
+			m.outputFrozen = true
+			visible := max(1, m.height-5)
+			if m.flash != "" {
+				visible--
+			}
+			if m.updateNotice != "" {
+				visible--
+			}
+			m.outputBack = min(max(0, len(m.outputLines(m.width))-max(1, visible)), m.outputBack+step)
+		case "j", "down", "pgdown":
+			step := 1
+			if msg.String() == "pgdown" {
+				step = max(1, m.height-7)
+			}
+			m.outputBack = max(0, m.outputBack-step)
+			if m.outputBack == 0 {
+				m.outputFrozen = false
+				m.refreshOutput()
+			}
+		case "end", " ":
+			m.outputBack = 0
+			m.outputFrozen = false
+			m.refreshOutput()
+		}
+		return m, nil
+	}
 	if m.revisionID != "" {
 		switch msg.String() {
 		case "esc":
@@ -273,6 +317,9 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "q":
 		m.detail = false
 		return m, nil
+	case "o":
+		m.outputFull = true
+		m.refreshOutput()
 	case "l":
 		m.activity = !m.activity
 		m.scroll = 0
@@ -573,6 +620,7 @@ func (m *Model) reload() {
 		}
 	}
 	m.refreshSummary()
+	m.refreshOutput()
 }
 
 func (m Model) selected() *store.Task {
@@ -641,6 +689,8 @@ func (m Model) View() string {
 	case m.help:
 		lines := strings.Split(strings.TrimSuffix(m.helpView(width), "\n"), "\n")
 		body = strings.Join(lines[:min(limit, len(lines))], "\n")
+	case m.detail && m.outputFull:
+		body = m.outputView(width, limit)
 	case m.detail:
 		body = m.detailView(width, limit)
 	default:
@@ -770,6 +820,17 @@ func (m Model) detailView(width, limit int) string {
 		lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(strings.TrimSpace(details)), "\n")...)
 		lines = append(lines, "")
 	}
+	if !m.activity && (m.output != "" || full.Status == "running" || full.Status == "queued") {
+		label := "Task output"
+		if activeTask(*full) {
+			label = "Live output"
+		}
+		lines = append(lines, titleStyle.Render(label)+"  "+mutedStyle.Render("o expand"))
+		recent := m.outputLines(width)
+		count := min(5, max(1, limit-len(lines)))
+		lines = append(lines, recent[max(0, len(recent)-count):]...)
+		lines = append(lines, "")
+	}
 	if m.activity {
 		lines = append(lines, "Task "+full.ID+" · base "+shortHash(full.BaseCommit))
 		if full.CandidateCommit != "" {
@@ -843,6 +904,7 @@ func (m Model) detailView(width, limit int) string {
 func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
+		" o                 expand live output in task details",
 		" /motion           turn the activity animation on or off",
 		" /setup            choose your assistants, models, and effort",
 		" /mode             choose Vibes, Vibing, or Vibe Maxing",
@@ -877,6 +939,9 @@ func (m Model) footer() string {
 	}
 	if m.detail {
 		focus = "detail"
+		if m.outputFull {
+			return "↑↓ scroll · Space follow latest · Esc back to task"
+		}
 		if m.revisionID != "" {
 			if strings.HasPrefix(m.revisionID, "follow:") {
 				return "Enter submit follow-up · Esc cancel"
@@ -885,28 +950,28 @@ func (m Model) footer() string {
 		}
 		if m.planRequest() != "" {
 			if len(m.pendingPlans()) > 1 {
-				return "a approve plan · e discuss · Tab next proposal · Esc list"
+				return "a approve plan · e discuss · Tab next proposal · o output · Esc list"
 			}
-			return "a approve plan · e discuss changes · l details · ↑↓ scroll · esc list"
+			return "a approve plan · e discuss changes · o output · l details · ↑↓ scroll · esc list"
 		}
 		if task := m.selected(); task != nil && task.NeedsInput {
 			for _, in := range inputsFor(m.snap, task.ID) {
 				if in.IsCheckoutBlock() {
-					return "Waiting for a clean checkout · automatic retry · esc list"
+					return "Waiting for a clean checkout · automatic retry · o output · esc list"
 				}
 			}
-			return "r retry after fixing blocker · ↑↓ scroll · esc list"
+			return "r retry after fixing blocker · o output · ↑↓ scroll · esc list"
 		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
 			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
-				return "m merge " + sub.Key + " · tab next ready subtask · l activity · f follow-up · esc list"
+				return "m merge " + sub.Key + " · tab next ready subtask · o output · l activity · f follow-up · esc list"
 			}
-			return "f follow-up · l activity · tab select ready subtask · esc list"
+			return "o output · f follow-up · l activity · tab select ready subtask · esc list"
 		}
 		if task := m.selected(); task != nil && task.Status == "merge_pending" && !task.MergeRequested {
-			return "m request merge · l activity · f follow-up · esc list"
+			return "m request merge · o output · l activity · f follow-up · esc list"
 		}
-		return "f follow-up · l activity · ↑↓ scroll · esc list"
+		return "o output · f follow-up · l activity · ↑↓ scroll · esc list"
 	}
 	if focus == "list" {
 		return "Enter open · ↑↓ select · Tab prompt"

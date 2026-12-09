@@ -54,6 +54,8 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 3. **Open a task.** Press Tab to focus the list, then Enter to see the task name, status, and changed files. Press `a` to accept a pending plan or `e` to discuss changes. Enter sends your feedback and the worker returns a revised proposal. Press `l` for phase and commit details, or `f` to submit a follow-up on the same branch in the same mode. When manual merging is enabled for Vibes or Vibing, use `m` on a ready task or selected child.
 4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. A merge conflict pauses automatic delivery for review. The worker waits while the target checkout has local changes or an active Git operation. It resumes when the checkout becomes available. Work and verification run in private worktrees. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
 
+**Watch a task work.** Select the task and press Enter. Its latest output appears automatically and refreshes as the assistant or command writes. Press **o** to expand it, **↑** or **Page Up** to pause and read earlier lines, **Space** to follow the newest output, and **Esc** to return to the task. For tasks split into smaller jobs, each section names the job and step. You can reopen a completed task to read its recent output. Commands that buffer their own output appear when they flush it.
+
 | Key | Prompt | Task list | Task detail |
 | --- | --- | --- | --- |
 | Enter | Submit prompt or slash command | Open selected task | |
@@ -62,6 +64,7 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 | Esc | Cancel the picker or focus the list | | Return to list |
 | ↑ / ↓ or k / j | | Move selection | Scroll |
 | a / e | | | Approve a plan / discuss changes |
+| o | | | Expand recent command output |
 | l / f | | | Toggle activity / submit a follow-up |
 | m | | Request merge or open a routed parent | Request the displayed merge |
 | r | | Retry selected parent | Retry parent |

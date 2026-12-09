@@ -30,12 +30,12 @@ func TestTeamExampleRoutesAndRunsEachAssignment(t *testing.T) {
 set -eu
 printf 'claude %s\n' "$*" | cut -c1-75 >> "$TEAM_CALLS"
 case "$*" in
-  *'--model opus'*) echo 'Implement and test the requested change.' ;;
+  *'--model opus'*) echo '{"type":"result","result":"Implement and test the requested change."}' ;;
   *'--permission-mode plan'*)
     cat >/dev/null
-    if test -f needs-repair; then echo 'Repair the UI'; else echo PASS; fi ;;
-  *'--effort high'*) cat > design.txt; touch needs-repair ;;
-  *'--effort medium'*) cat > repair.txt; rm needs-repair ;;
+    if test -f needs-repair; then echo '{"type":"result","result":"Repair the UI"}'; else echo '{"type":"result","result":"PASS"}'; fi ;;
+  *'--effort high'*) cat > design.txt; touch needs-repair; echo '{"type":"result","result":"Wrote UI"}' ;;
+  *'--effort medium'*) cat > repair.txt; rm needs-repair; echo '{"type":"result","result":"Repaired UI"}' ;;
   *) exit 1 ;;
 esac
 `,

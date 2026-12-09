@@ -52,6 +52,24 @@ func (team Team) For(role string) Assistant {
 	return team["general"]
 }
 
+// Worker returns the guided assignment for a work or repair command.
+// Custom routed profiles continue to run their own commands.
+func (team Team) Worker(profile string, repair bool) Assistant {
+	if repair {
+		if a, ok := team["repair"]; ok {
+			return a
+		}
+	}
+	switch profile {
+	case "", "general":
+		return team["general"]
+	case "frontend":
+		return team["frontend"]
+	default:
+		return Assistant{}
+	}
+}
+
 // SaveTeam edits only the settings owned by the picker. In particular a
 // project can keep its own checks, merge policy, and custom settings.
 func SaveTeam(repo string, team Team) error {

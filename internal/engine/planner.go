@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,12 +15,14 @@ import (
 	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 	"vibeq/internal/store"
+	"vibeq/internal/tasklog"
 )
 
 // planWithHarness runs against the exact task revision in a disposable worktree.
 // Native planners receive the same repository, history and discussion context
 // as a project-supplied planner command.
-func planWithHarness(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, commit, topic string) (string, error) {
+func planWithHarness(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, commit, topic string, stream *tasklog.Writer) (string, error) {
+	defer stream.Close()
 	history, err := st.RecentTaskSummaries(task.ID, task.TargetBranch)
 	if err != nil {
 		return "", err
@@ -60,8 +63,18 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 		}
 		switch harness {
 		case "codex":
-			return codexPlan(ctx, dir, instruction, assignment)
-		case "claude", "grok", "agent":
+			return codexPlan(ctx, dir, instruction, assignment, stream)
+		case "claude":
+			args := append([]string{"-p", "--permission-mode", "plan"}, assignment.Options()...)
+			plan, err := runClaude(ctx, dir, args, envFor(task, commit), instruction, stream)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(plan) == "" {
+				return "", fmt.Errorf("Claude returned an empty plan")
+			}
+			return strings.TrimSpace(plan), nil
+		case "grok", "agent":
 			argv = append([]string{harness, "--permission-mode", "plan"}, assignment.Options()...)
 			argv = append(argv, "-p", instruction)
 		case "cursor-agent":
@@ -76,13 +89,14 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 	if len(cfg.Commands.Plan) > 0 {
 		cmd.Stdin = strings.NewReader(instruction)
 	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	stdout, err := cmd.Output()
+	var stderr, stdout bytes.Buffer
+	cmd.Stderr = io.MultiWriter(&stderr, stream)
+	cmd.Stdout = io.MultiWriter(&stdout, stream)
+	err = cmd.Run()
 	if err != nil {
 		return "", fmt.Errorf("planner %s: %w: %s", argv[0], err, trim(stderr.String()))
 	}
-	plan := strings.TrimSpace(string(stdout))
+	plan := strings.TrimSpace(stdout.String())
 	if plan == "" {
 		return "", fmt.Errorf("planner %s returned an empty plan", argv[0])
 	}

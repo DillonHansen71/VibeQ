@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"vibeq/internal/config"
@@ -24,15 +25,21 @@ read -r start
 echo '{"id":2,"result":{"thread":{"id":"test"},"model":"provider-default","reasoningEffort":"low"}}'
 IFS= read -r turn
 printf '%s\n' "$turn" > "$PLAN_TRACE"
-echo '{"method":"item/completed","params":{"item":{"type":"plan","text":"Proposed work"}}}'
+echo '{"method":"item/plan/delta","params":{"itemId":"plan1","delta":"Proposed "}}'
+echo '{"method":"item/plan/delta","params":{"itemId":"plan1","delta":"work"}}'
+echo '{"method":"item/completed","params":{"item":{"id":"plan1","type":"plan","text":"Proposed work"}}}'
 echo '{"method":"turn/completed","params":{"turn":{"status":"completed"}}}'
 `), 0755)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, err = codexPlan(t.Context(), dir, "Plan the work", config.Assistant{Assistant: "codex", Model: "chosen-model", Effort: "high"})
+	var output strings.Builder
+	_, err = codexPlan(t.Context(), dir, "Plan the work", config.Assistant{Assistant: "codex", Model: "chosen-model", Effort: "high"}, &output)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if got := output.String(); got != "Proposed work\n" {
+		t.Fatalf("unexpected streamed plan %q", got)
 	}
 	data, err := os.ReadFile(trace)
 	if err != nil {

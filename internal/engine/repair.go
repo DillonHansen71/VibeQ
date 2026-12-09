@@ -9,6 +9,7 @@ import (
 	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 	"vibeq/internal/store"
+	"vibeq/internal/tasklog"
 )
 
 func validationFailed(st *store.Store, task store.Parent, child, phase, summary, evidence string) error {
@@ -39,6 +40,7 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 		return err
 	}
 	commit := task.CandidateCommit
+	repairLabel := ""
 	prompt := task.Prompt
 	profile := task.Profile
 	env := envFor(task, commit)
@@ -49,6 +51,7 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 		}
 		commit, prompt, profile = sub.CandidateCommit, sub.Prompt, sub.Profile
 		env = subEnv(task, sub, commit)
+		repairLabel = sub.Key + " · "
 	}
 	if in.Status == "planning" {
 		task.Profile = profile
@@ -57,7 +60,7 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 			return err
 		}
 		request := fmt.Sprintf("Deliverable: %s\nValidation failed during %s: %s\n%s\n%s\nPropose a short rework plan and how to verify it.", prompt, in.Phase, in.Summary, in.Evidence, in.Response)
-		plan, err := planWithHarness(ctx, st, repo, task, cfg, commit, "Accepted implementation plan:\n"+original+"\n"+request)
+		plan, err := planWithHarness(ctx, st, repo, task, cfg, commit, "Accepted implementation plan:\n"+original+"\n"+request, tasklog.Open(repo, task.ID, repairLabel+"Repair plan"))
 		if err != nil {
 			return st.RepairError(in, "Repair planner failed: "+err.Error())
 		}
@@ -84,7 +87,7 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 	}
 	defer gitx.RemoveWorktree(repo, dir)
 	env = append(env, "VIBEQ_TASK_PROMPT="+prompt, "VIBEQ_PLAN="+in.Evidence, "VIBEQ_PROMPT="+prompt+"\nRepair the failed validation:\n"+in.Evidence)
-	out, tokens, err := execCmd(ctx, dir, argv, env)
+	out, tokens, err := execAssistant(ctx, dir, argv, env, tasklog.Open(repo, task.ID, repairLabel+"Repair"), cfg.Team.Worker(profile, true), false)
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

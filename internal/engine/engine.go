@@ -1,10 +1,12 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"os/exec"
@@ -15,6 +17,7 @@ import (
 	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 	"vibeq/internal/store"
+	"vibeq/internal/tasklog"
 )
 
 const (
@@ -503,7 +506,7 @@ func runWork(ctx context.Context, st *store.Store, repo string, task store.Paren
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Work, workEnv(envFor(task, head), task.Prompt, task.Plan))
+	out, tokens, err := execAssistant(ctx, wt, cfg.Commands.Work, workEnv(envFor(task, head), task.Prompt, task.Plan), tasklog.Open(repo, task.ID, "Work"), cfg.Team.Worker(task.Profile, false), false)
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", "", trim(out+"\n"+err.Error()), "", tokens)
 		return retryOrBlock(st, task.ID, "work", "work", "work command failed", trim(out+"\n"+err.Error()))
@@ -554,7 +557,7 @@ func runReview(ctx context.Context, st *store.Store, repo string, task store.Par
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, wt, cfg.Commands.Review, envFor(task, task.CandidateCommit))
+	out, tokens, err := execAssistant(ctx, wt, cfg.Commands.Review, envFor(task, task.CandidateCommit), tasklog.Open(repo, task.ID, "Review"), cfg.Team.For("review"), true)
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, trim(out+"\n"+err.Error()), hash, tokens)
 		return validationFailed(st, task, "", "model_review", "model review failed", trim(out+"\n"+err.Error()))
@@ -600,7 +603,7 @@ func runAcceptance(ctx context.Context, st *store.Store, repo string, task store
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, envFor(task, commit))
+	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, envFor(task, commit), tasklog.Open(repo, task.ID, phase))
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
@@ -652,7 +655,8 @@ func block(st *store.Store, parentID, phase, transition, summary, evidence strin
 	return errBlocked
 }
 
-func execCmd(ctx context.Context, dir string, argv []string, env []string) (string, *int, error) {
+func execCmd(ctx context.Context, dir string, argv []string, env []string, stream *tasklog.Writer) (string, *int, error) {
+	defer stream.Close()
 	if len(argv) == 0 {
 		return "", nil, fmt.Errorf("empty command")
 	}
@@ -661,8 +665,14 @@ func execCmd(ctx context.Context, dir string, argv []string, env []string) (stri
 	cmd := exec.CommandContext(cctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
-	out, err := cmd.CombinedOutput()
-	text := string(out)
+	var capture bytes.Buffer
+	cmd.Stdout = io.MultiWriter(&capture, stream)
+	cmd.Stderr = cmd.Stdout
+	err := cmd.Run()
+	if err != nil {
+		fmt.Fprintf(stream, "\n%v\n", err)
+	}
+	text := capture.String()
 	tokens := parseTokens(text)
 	if len(text) > 4000 {
 		text = text[len(text)-4000:]

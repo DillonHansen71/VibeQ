@@ -12,6 +12,7 @@ import (
 	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 	"vibeq/internal/store"
+	"vibeq/internal/tasklog"
 )
 
 var errRebuild = errors.New("rebuild landing commit")
@@ -264,7 +265,7 @@ func runParentRework(ctx context.Context, st *store.Store, repo string, task sto
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Rework, envFor(task, task.CandidateCommit))
+	out, tokens, err := execAssistant(ctx, worktree, cfg.Commands.Rework, envFor(task, task.CandidateCommit), tasklog.Open(repo, task.ID, "Repair"), cfg.Team.Worker(task.Profile, true), false)
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)

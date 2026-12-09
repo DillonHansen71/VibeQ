@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
 
@@ -14,7 +15,7 @@ import (
 
 // Codex exposes its native Plan mode through the app-server turn protocol.
 // The completed plan item is the proposal shown to the user.
-func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant) (string, error) {
+func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assistant, output io.Writer) (string, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "codex", "app-server")
@@ -52,6 +53,7 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 		return "", err
 	}
 	var plan string
+	streamed := map[string]bool{}
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 4096), 16<<20)
 	for scanner.Scan() {
@@ -65,8 +67,9 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 				ReasoningEffort *string
 			}
 			Params struct {
-				Item struct{ Type, Text string }
-				Turn struct {
+				Item          struct{ ID, Type, Text, AggregatedOutput string }
+				ItemID, Delta string
+				Turn          struct {
 					Status string
 					Error  *struct{ Message string }
 				}
@@ -104,8 +107,29 @@ func codexPlan(ctx context.Context, dir, prompt string, assignment config.Assist
 				"collaborationMode": object{"mode": "plan", "settings": settings},
 				"input":             []object{{"type": "text", "text": prompt + "\nReturn a proposed plan in this turn. Include assumptions or open questions in the plan for the user to discuss."}},
 			})
-		case msg.Method == "item/completed" && msg.Params.Item.Type == "plan":
-			plan = strings.TrimSpace(msg.Params.Item.Text)
+		case msg.Method == "item/plan/delta" || msg.Method == "item/agentMessage/delta" || msg.Method == "item/commandExecution/outputDelta":
+			if msg.Params.Delta != "" {
+				io.WriteString(output, msg.Params.Delta)
+				streamed[msg.Params.ItemID] = true
+			}
+		case msg.Method == "item/completed":
+			item := msg.Params.Item
+			text := item.Text
+			switch item.Type {
+			case "plan":
+				plan = strings.TrimSpace(item.Text)
+			case "agentMessage":
+			case "commandExecution":
+				text = item.AggregatedOutput
+			default:
+				continue
+			}
+			if streamed[item.ID] {
+				fmt.Fprintln(output)
+				delete(streamed, item.ID)
+			} else if text != "" {
+				fmt.Fprintln(output, text)
+			}
 		case msg.Method == "turn/completed":
 			if msg.Params.Turn.Error != nil {
 				return "", fmt.Errorf("Codex planning failed: %s", msg.Params.Turn.Error.Message)
