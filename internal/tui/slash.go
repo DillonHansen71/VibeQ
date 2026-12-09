@@ -1,0 +1,158 @@
+package tui
+
+import (
+	"strings"
+
+	tea "github.com/charmbracelet/bubbletea"
+
+	"vibeq/internal/config"
+)
+
+type suggestion struct {
+	value, description string
+}
+
+var commands = []suggestion{
+	{"/mode", "Choose a submission mode"},
+	{"/branch", "Choose a target branch"},
+	{"/check", "Set or clear the next acceptance check"},
+	{"/help", "Show keyboard shortcuts"},
+	{"/quit", "Close help"},
+}
+
+var modes = []suggestion{
+	{config.Vibes, "Approve a plan before work starts"},
+	{config.Vibing, "Start automatically, then verify"},
+	{config.VibeMax, "Start automatically and skip verification"},
+}
+
+type slashMenu struct {
+	command string // Empty while completing the command name.
+	options []suggestion
+	index   int
+	current string
+}
+
+func (m Model) slashMenu() *slashMenu {
+	text := strings.TrimLeft(m.prompt.Value(), " ")
+	if m.detail || m.focus != focusPrompt || !strings.HasPrefix(text, "/") {
+		return nil
+	}
+	command, arg, hasArg := strings.Cut(text, " ")
+	menu := &slashMenu{}
+	var options []suggestion
+	query := strings.ToLower(command)
+	if !hasArg {
+		options = commands
+	} else {
+		menu.command = command
+		query = strings.TrimSpace(arg)
+		switch command {
+		case "/mode":
+			options, menu.current = modes, m.mode
+			query = strings.ToLower(query)
+			if mode, err := config.ParseMode(query); err == nil {
+				query = mode
+			}
+		case "/branch":
+			menu.current = m.branch
+			for _, name := range m.branches {
+				options = append(options, suggestion{value: name})
+			}
+		default:
+			return nil // Free-form arguments belong to the text input.
+		}
+	}
+	for _, option := range options {
+		if strings.HasPrefix(option.value, query) {
+			if option.value == query || (query == "" && option.value == menu.current) {
+				menu.index = len(menu.options)
+			}
+			menu.options = append(menu.options, option)
+		}
+	}
+	// Keep navigation stable if the worker refreshes the branch list.
+	for i, option := range menu.options {
+		if option.value == m.slashChoice {
+			menu.index = i
+			break
+		}
+	}
+	return menu
+}
+
+func (m *Model) handleSuggestion(menu *slashMenu, key tea.KeyMsg) bool {
+	action := key.String()
+	switch action {
+	case "esc":
+		m.prompt.SetValue("")
+		m.slashChoice = ""
+		return true
+	case "up", "down", "enter", "tab":
+	default:
+		return false
+	}
+	if len(menu.options) == 0 {
+		return true
+	}
+	i := menu.index
+	switch action {
+	case "up", "down":
+		step := 1
+		if action == "up" {
+			step = -1
+		}
+		i = (i + step + len(menu.options)) % len(menu.options)
+		m.slashChoice = menu.options[i].value
+	default:
+		value := menu.options[i].value
+		typed := strings.TrimSpace(m.prompt.Value())
+		m.slashChoice = ""
+		if menu.command == "" {
+			switch value {
+			case "/mode", "/branch":
+				value += " "
+			case "/check":
+				// Enter on the complete command retains its clear-override action.
+				if action == "tab" || typed != value {
+					value += " "
+				}
+			}
+		} else {
+			value = menu.command + " " + value
+		}
+		if action == "enter" && !strings.HasSuffix(value, " ") {
+			m.applySlash(value)
+			value = ""
+		}
+		m.prompt.SetValue(value)
+		m.prompt.CursorEnd()
+	}
+	return true
+}
+
+func (menu slashMenu) lines(width, limit int) []string {
+	if len(menu.options) == 0 {
+		return []string{mutedStyle.Render(trunc("No matches · edit the text or press Esc", width))}
+	}
+	start := max(0, menu.index-limit+1)
+	var lines []string
+	for i := start; i < min(len(menu.options), start+limit); i++ {
+		opt := menu.options[i]
+		label := opt.value
+		if opt.value == menu.current {
+			label += " (current)"
+		}
+		if opt.description != "" {
+			label += "  " + opt.description
+		}
+		line := "  " + label
+		if i == menu.index {
+			line = selStyle.Render(trunc("> "+label, width))
+		} else {
+			line = trunc(line, width)
+		}
+		lines = append(lines, line)
+	}
+	return lines
+}

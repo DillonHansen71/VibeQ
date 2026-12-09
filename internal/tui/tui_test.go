@@ -359,3 +359,61 @@ func TestDetachAndRetryFromDetail(t *testing.T) {
 		t.Fatal("confirmed checkout did not land")
 	}
 }
+
+func TestSlashModePicker(t *testing.T) {
+	repo := initRepo(t)
+	m := tui.New(repo)
+	typeText(&m, "/")
+	if !strings.Contains(m.View(), "/mode  Choose a submission mode") || !strings.Contains(m.View(), "/branch") {
+		t.Fatalf("missing command suggestions:\n%s", m.View())
+	}
+	typeText(&m, "mo")
+	press(&m, tea.KeyTab)
+	if !strings.Contains(m.View(), "> vibing (current)") || !strings.Contains(m.View(), "vibe-max") {
+		t.Fatalf("mode picker did not open:\n%s", m.View())
+	}
+	press(&m, tea.KeyDown)
+	press(&m, tea.KeyTab)
+	if !strings.Contains(m.View(), "> /mode vibe-max") {
+		t.Fatalf("Tab did not fill the prompt:\n%s", m.View())
+	}
+	press(&m, tea.KeyEsc)
+	submit(&m, "first")
+	// Enter opens the picker for the full command. Typing filters its values.
+	submit(&m, "/mode")
+	typeText(&m, "vibe-m")
+	if !strings.Contains(m.View(), "> vibe-max") || strings.Contains(m.View(), "(current)") {
+		t.Fatalf("mode filter did not narrow the choices:\n%s", m.View())
+	}
+	press(&m, tea.KeyEnter)
+	submit(&m, "second")
+	tasks := state(t, repo).Tasks
+	if len(tasks) != 2 || tasks[0].Mode != config.Vibing || tasks[1].Mode != config.VibeMax {
+		t.Fatalf("cancel and confirm submitted the wrong modes: %+v", tasks)
+	}
+}
+
+func TestSlashBranchPickerAndCheckArgument(t *testing.T) {
+	repo := initRepo(t)
+	for i := 0; i < 8; i++ {
+		git(t, repo, "branch", fmt.Sprintf("feature-%d", i))
+	}
+	m := tui.New(repo)
+	send(&m, tea.WindowSizeMsg{Width: 60, Height: 8})
+	typeText(&m, "/br")
+	press(&m, tea.KeyEnter)
+	typeText(&m, "feat")
+	press(&m, tea.KeyUp)
+	if view := m.View(); !strings.Contains(view, "> feature-7") || strings.Count(view, "\n")+1 > 8 {
+		t.Fatalf("selected branch outside viewport:\n%s", view)
+	}
+	press(&m, tea.KeyEnter)
+	typeText(&m, "/ch")
+	press(&m, tea.KeyTab)
+	submit(&m, "test -s README.md")
+	submit(&m, "branch task")
+	task := state(t, repo).Tasks[0]
+	if task.TargetBranch != "feature-7" || task.SubmittedCheck == nil || *task.SubmittedCheck != "test -s README.md" {
+		t.Fatalf("wrong branch or free-form check: %+v", task.Parent)
+	}
+}

@@ -56,7 +56,7 @@ The default work command writes the prompt into `.vibeq-change.md`, and the work
 
 Run `./vibeq` in a terminal. It opens the prompt and starts a background worker. Closing the TUI leaves the worker processing queued work. Its output goes to `.vibeq/worker.log`.
 
-Choose a mode with `/mode vibes`, `/mode vibing`, or `/mode vibe-max`. The selection applies to subsequent prompts in this TUI session. Every mode waits for an explicit merge.
+Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open the mode picker. The current mode is highlighted. Type to filter or use ↑/↓ to move, then press Enter to apply. Tab fills the highlighted suggestion into the prompt. Esc cancels the picker. The same controls work for `/branch`. You can also enter a full command such as `/mode vibes`. The selection applies to subsequent prompts in this TUI session. Every mode waits for an explicit merge.
 
 | Mode | Before work | After work |
 | --- | --- | --- |
@@ -72,9 +72,9 @@ Choose a mode with `/mode vibes`, `/mode vibing`, or `/mode vibe-max`. The selec
 | Key | Prompt | Task list | Task detail |
 | --- | --- | --- | --- |
 | Enter | Submit prompt or slash command | Open selected task | |
-| Tab | Focus list | Focus prompt | Select next ready child |
+| Tab | Complete a suggestion or focus the list | Focus prompt | Select next ready child |
 | Shift+Tab | | | Select previous ready child |
-| Esc | Focus list | | Return to list |
+| Esc | Cancel the picker or focus the list | | Return to list |
 | ↑ / ↓ or k / j | | Move selection | Scroll |
 | m | | Request merge or open a routed parent | Request the displayed merge |
 | r | | Retry selected parent | Retry parent |

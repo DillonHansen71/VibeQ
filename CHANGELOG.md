@@ -4,7 +4,7 @@
 
 ### Added
 
-- Select Vibes, Vibing, or Vibe MAX with `/mode` or `--mode` on submissions and schedules. Approve or revise a Vibes plan before work starts. Vibe MAX skips verification and still requires merge approval.
+- Select Vibes, Vibing, or Vibe MAX with `/mode` or `--mode` on submissions and schedules. Type `/` to browse and autocomplete commands, modes, and target branches with the arrow keys, Tab, and Enter. Approve or revise a Vibes plan before work starts. Vibe MAX skips verification and still requires merge approval.
 - Use `vibeq version`, `vibeq update --check`, and `vibeq update` to inspect and update an installation. The TUI checks for updates at startup. Stable installations follow Git version tags, and `--channel main` follows the source branch.
 - Route a prompt into dependent subtasks with separate work profiles and checks. Approve ready children from the TUI and see how many have landed.
 - Schedule prompts on a target branch and configure upstream fast-forwards, pushes, and local pull-request records.

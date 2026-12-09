@@ -44,6 +44,7 @@ type Model struct {
 	profile       string
 	discovered    []string
 	focus         int
+	slashChoice   string
 	prompt        textinput.Model
 	snap          store.Snapshot
 	order         []string
@@ -133,6 +134,10 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m.onDetailKey(msg)
 	}
 	if m.focus == focusPrompt {
+		if menu := m.slashMenu(); menu != nil && m.handleSuggestion(menu, msg) {
+			return m, nil
+		}
+		m.slashChoice = ""
 		switch msg.String() {
 		case "enter":
 			return m.submit()
@@ -606,8 +611,17 @@ func (m Model) View() string {
 	footer = footer[len(footer)-footCount:]
 	headLines = headLines[:min(len(headLines), max(0, m.height-footCount-1))]
 	limit := max(1, m.height-len(headLines)-len(footer))
+	var menuLines []string
+	if menu := m.slashMenu(); menu != nil {
+		menuLines = menu.lines(width, min(limit, 6))
+		limit -= len(menuLines)
+		if len(footer) > 0 {
+			footer[len(footer)-1] = mutedStyle.Render(trunc("↑↓ select · Tab complete · Enter choose · Esc cancel", width))
+		}
+	}
 	var body string
 	switch {
+	case limit == 0:
 	case m.help:
 		lines := strings.Split(strings.TrimSuffix(m.helpView(width), "\n"), "\n")
 		body = strings.Join(lines[:min(limit, len(lines))], "\n")
@@ -616,7 +630,11 @@ func (m Model) View() string {
 	default:
 		body = m.listView(width, limit)
 	}
-	return strings.Join(append(append(headLines, body), footer...), "\n")
+	if body != "" {
+		headLines = append(headLines, body)
+	}
+	headLines = append(headLines, menuLines...)
+	return strings.Join(append(headLines, footer...), "\n")
 }
 
 func (m Model) header(width int) string {
@@ -785,7 +803,8 @@ func (m Model) detailView(width, limit int) string {
 
 func (m Model) helpView(width int) string {
 	text := []string{
-		" /mode <mode>      vibes, vibing (default), or vibe-max",
+		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
+		" /mode             choose Vibes, Vibing, or Vibe MAX",
 		" /branch <name>    target branch for the next prompt",
 		" /check <command>  acceptance command for the next prompt",
 		" /check            clear the acceptance override",
@@ -843,7 +862,7 @@ func (m Model) footer() string {
 		}
 		return "↑↓ scroll · esc list"
 	}
-	return fmt.Sprintf("%s · %s · %s · tab focus · /help", m.branch, check, focus)
+	return fmt.Sprintf("%s · %s · %s · tab focus · / commands", m.branch, check, focus)
 }
 
 func orderIDs(preferred string, tasks []store.Task) []string {
