@@ -4,6 +4,8 @@
 
 ### Added
 
+- The README and TUI share a synthesizer-inspired VibeQ logo. The terminal uses a compact mark on small screens, distinct task status symbols, and an activity meter you can toggle with `/motion`.
+
 - Select a mode with `/mode` or `--mode`. Vibes asks you to approve or discuss harness-generated implementation and repair plans. Vibing starts automatically and asks for guidance after its repair budget is exhausted. Vibe Maxing accepts plans, skips validation, and merges automatically. Existing `vibe-max` commands still work. Type `/` for keyboard completion.
 - Task details show the task name, status, changed files, and the outcome when a work command prints `VIBEQ_SUMMARY=<text>`. Press `l` for activity or `f` to submit a follow-up. Configure a native planning harness or `commands.plan` for new tasks.
 - Use `vibeq version`, `vibeq update --check`, and `vibeq update` to inspect and update an installation. The TUI checks for updates at startup. Stable installations follow Git version tags, and `--channel main` follows the source branch.

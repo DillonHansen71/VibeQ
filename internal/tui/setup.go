@@ -249,7 +249,9 @@ func (s *setupEditor) view(width, height int) string {
 		title = role
 		hint = "How much effort? Higher effort can take longer."
 	}
-	lines := []string{titleStyle.Render(trunc(title, width)), trunc(hint, width)}
+	expanded := s.page == rolesPage && width >= 58 && height >= 18
+	heading := masthead(title, width, expanded, 0)
+	lines := append(strings.Split(heading, "\n"), trunc(hint, width))
 	if s.message != "" {
 		lines = append(lines, trunc(s.message, width))
 	}

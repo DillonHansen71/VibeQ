@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="168" viewBox="0 0 720 168" role="img" aria-labelledby="title desc">
+  <title id="title">VibeQ</title>
+  <desc id="desc">A mint-green Q encloses three apricot level bars beside the VibeQ wordmark on a dark blue synthesizer panel.</desc>
+  <defs>
+    <clipPath id="panel"><rect width="720" height="168" rx="22"/></clipPath>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1.15" fill="#36545b"/>
+    </pattern>
+  </defs>
+  <g clip-path="url(#panel)">
+    <rect width="720" height="168" fill="#172a33"/>
+    <rect x="452" width="268" height="168" fill="url(#grid)"/>
+    <!-- Three offset scope traces on the instrument panel. -->
+    <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M466 113h38c18 0 19-30 34-30s18 52 36 52 18-92 39-92 21 65 40 65h78" stroke="#25474c" stroke-width="3"/>
+      <path d="M476 99h28c18 0 19-30 34-30s18 52 36 52 18-92 39-92 21 65 40 65h78" stroke="#376464" stroke-width="3"/>
+      <path d="M488 85h16c18 0 19-30 34-30s18 52 36 52 18-92 39-92 21 65 40 65h78" stroke="#57928a" stroke-width="3"/>
+      <circle cx="488" cy="85" r="4" fill="#ffb27e"/>
+    </g>
+    <!-- The open corner of the Q becomes its tail. -->
+    <path d="M126 101V62q0-17-17-17H64q-17 0-17 17v43q0 17 17 17h44l22 14-12-24" fill="none" stroke="#96e8cf" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+    <g fill="#ffb27e">
+      <rect x="65" y="84" width="10" height="18" rx="3"/>
+      <rect x="81" y="64" width="10" height="38" rx="3"/>
+      <rect x="97" y="75" width="10" height="27" rx="3"/>
+    </g>
+    <!-- Custom monoline lettering remains identical across SVG renderers. -->
+    <g transform="translate(156 44)" fill="none" stroke="#faf3df" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+      <path d="m3 11 25 64 25-64 M69 34v41 M92 9v66"/>
+      <path d="M92 54c0-14 8-22 20-22s20 9 20 22-8 22-20 22-20-9-20-22Z"/>
+      <path d="M187 63c-5 10-12 13-21 13-13 0-22-9-22-22s9-22 22-22c12 0 20 8 20 20h-41"/>
+      <path d="M229 10c-18 0-28 12-28 33s10 33 28 33 28-12 28-33-10-33-28-33Z" stroke="#96e8cf"/>
+      <path d="m236 60 23 23" stroke="#ffb27e"/>
+      <circle cx="69" cy="14" r="5.5" fill="#ffb27e" stroke="none"/>
+    </g>
+  </g>
+</svg>

@@ -1,4 +1,4 @@
-# vibeQ
+# ![VibeQ](docs/art/vibeq.svg)
 
 VibeQ helps you describe a change, choose an AI assistant to make it, and review the result in your project.
 
@@ -44,6 +44,8 @@ The default channel is **stable**. Reopen the TUI after an update. Workers runni
 ## Use the TUI
 
 Run `./vibeq` in a terminal. It opens the prompt and starts a background worker. Closing the TUI leaves the worker processing queued work. Its output goes to `.vibeq/worker.log`.
+
+The three bars in the VibeQ logo move gently while a task runs. Type `/motion` to turn the animation off or on for this session.
 
 Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open the mode picker. The current mode is highlighted. Type to filter or use ↑/↓ to move, then press Enter to apply. Tab fills the highlighted suggestion into the prompt. Esc cancels the picker. The same controls work for `/branch`. You can also enter a full command such as `/mode vibes`. The selection applies to subsequent prompts in this TUI session.
 

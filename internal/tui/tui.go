@@ -5,6 +5,7 @@ package tui
 
 import (
 	"fmt"
+	"os"
 	"slices"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
+	"github.com/charmbracelet/x/ansi"
 
 	"vibeq/internal/config"
 	"vibeq/internal/engine"
@@ -29,6 +31,8 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
+	frame         int
+	motion        bool
 	setup         *setupEditor
 	repo          string
 	branch        string
@@ -57,17 +61,6 @@ type Model struct {
 	height        int
 }
 
-var (
-	titleStyle = lipgloss.NewStyle().Bold(true).Foreground(lipgloss.Color("111"))
-	mutedStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
-	warnStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("215"))
-	badStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
-	okStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("114"))
-	pendStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("111"))
-	selStyle   = lipgloss.NewStyle().Background(lipgloss.Color("236")).Foreground(lipgloss.Color("255"))
-	ruleStyle  = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))
-)
-
 func New(repo string) Model {
 	ti := textinput.New()
 	ti.Placeholder = "Describe a change to land on this branch"
@@ -75,7 +68,7 @@ func New(repo string) Model {
 	ti.CharLimit = 4000
 	ti.Width = 72
 	ti.Focus()
-	m := Model{repo: repo, prompt: ti, width: 80, height: 24, focus: focusPrompt, branch: "main", mode: config.Vibing}
+	m := Model{motion: os.Getenv("TERM") != "dumb" && os.Getenv("NO_COLOR") == "", repo: repo, prompt: ti, width: 80, height: 24, focus: focusPrompt, branch: "main", mode: config.Vibing}
 	if b, err := gitx.CurrentBranch(repo); err == nil {
 		m.branch = b
 	} else if branches, err := gitx.Branches(repo); err == nil && len(branches) > 0 {
@@ -120,6 +113,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, nil
 	case tickMsg:
 		m.reload()
+		m.advanceMeter()
 		return m, m.schedule()
 	case tea.KeyMsg:
 		return m.onKey(msg)
@@ -413,6 +407,13 @@ func (m *Model) applySlash(text string) {
 		arg = strings.TrimSpace(fields[1])
 	}
 	switch fields[0] {
+	case "/motion":
+		m.motion = !m.motion
+		m.frame = 0
+		m.flash = "Activity animation off"
+		if m.motion {
+			m.flash = "Activity animation on"
+		}
 	case "/setup":
 		m.OpenSetup()
 	case "/help", "/h":
@@ -661,7 +662,14 @@ func (m Model) header(width int) string {
 	if task := m.selected(); m.detail && task != nil {
 		branch, mode = task.TargetBranch, task.Mode
 	}
-	return trunc(titleStyle.Render("vibeQ")+"  "+name+" · "+branch+" · "+config.ModeLabel(mode), width)
+	context := name + " · " + branch + " · " + config.ModeLabel(mode)
+	browsing := !m.detail && !m.help && m.slashMenu() == nil
+	expanded := width >= 58 && m.height >= 18 && browsing
+	frame := 0
+	if browsing {
+		frame = m.frame
+	}
+	return masthead(context, width, expanded, frame)
 }
 
 func (m Model) listView(width, limit int) string {
@@ -679,8 +687,11 @@ func (m Model) listView(width, limit int) string {
 		lines = append(lines, titleStyle.Render(trunc(branch, width)))
 		for _, g := range groups {
 			for _, task := range g.tasks {
-				line := fmt.Sprintf("    ● %s", trunc(taskName(task.Prompt), width/2))
-				meta := statusLabel(groupKey(task))
+				key := groupKey(task)
+				mark := taskMark(key)
+				name := trunc(taskName(task.Prompt), width/2)
+				line := "    " + colorStatus(key).Render(mark) + " " + name
+				meta := statusLabel(key)
 				if d := age(task); d != "" {
 					meta += "  " + d
 				}
@@ -697,7 +708,7 @@ func (m Model) listView(width, limit int) string {
 				if index == m.cursor {
 					selectedLine = len(lines)
 					if m.focus == focusList {
-						row = selStyle.Render(fit("> "+strings.TrimSpace(line)+"  "+meta, width))
+						row = selStyle.Render(fit("> "+mark+" "+name+"  "+meta, width))
 					}
 				}
 				lines = append(lines, trunc(row, width))
@@ -832,6 +843,7 @@ func (m Model) detailView(width, limit int) string {
 func (m Model) helpView(width int) string {
 	text := []string{
 		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
+		" /motion           turn the activity animation on or off",
 		" /setup            choose your assistants, models, and effort",
 		" /mode             choose Vibes, Vibing, or Vibe Maxing",
 		" /branch <name>    target branch for the next prompt",
@@ -1072,14 +1084,7 @@ func trunc(s string, n int) string {
 	if n < 1 {
 		return ""
 	}
-	if lipgloss.Width(s) <= n {
-		return s
-	}
-	r := []rune(s)
-	for len(r) > 0 && lipgloss.Width(string(r)) > n-1 {
-		r = r[:len(r)-1]
-	}
-	return string(r) + "…"
+	return ansi.Truncate(s, n, "…")
 }
 
 func fit(s string, n int) string {
