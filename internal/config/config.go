@@ -14,6 +14,7 @@ import (
 
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
+	AutoMerge      bool             `json:"auto_merge"`
 	Profile        Profile          `json:"profile"`
 	Profiles       []Profile        `json:"profiles,omitempty"`
 	Phases         map[string]Phase `json:"phases"`
@@ -56,6 +57,7 @@ type Commands struct {
 
 func Default() Config {
 	return Config{
+		AutoMerge: true,
 		Profile: Profile{
 			Name:        "default",
 			Description: "General changes",
@@ -125,6 +127,8 @@ func Save(repo string, cfg Config) error {
 
 func Parse(raw string) (Config, error) {
 	cfg := Default()
+	// Snapshots written before automatic landing required explicit approval.
+	cfg.AutoMerge = false
 	if strings.TrimSpace(raw) == "" {
 		return cfg, nil
 	}

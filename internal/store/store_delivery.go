@@ -33,8 +33,9 @@ func (s *Store) DueSchedules(now string) ([]Schedule, error) {
 		WHERE next_run <= ?
 		AND (
 			active_parent_id IS NULL OR active_parent_id = ''
-			OR active_parent_id NOT IN (
-				SELECT id FROM parents WHERE status IN ('queued', 'running', 'merge_pending')
+			OR EXISTS (
+				SELECT 1 FROM parents p WHERE p.id = active_parent_id AND p.created_at < schedules.next_run
+				AND p.status NOT IN ('queued','running','merge_pending')
 			)
 		)
 		ORDER BY next_run LIMIT 1`, now)
@@ -101,4 +102,44 @@ func (s *Store) ListPRs() ([]PullRequest, error) {
 		return nil, nil
 	}
 	return out, nil
+}
+
+// ReadyToMerge records verification and the dispatch decision in one transition.
+func (s *Store) ReadyToMerge(parent, child string, automatic bool) error {
+	if child != "" {
+		_, err := s.db.Exec(`UPDATE subtasks SET status='merge_pending',merge_requested=?,updated_at=? WHERE id=? AND parent_id=?`, automatic, Now(), child, parent)
+		return err
+	}
+	_, err := s.db.Exec(`UPDATE parents SET status='merge_pending',merge_requested=?,updated_at=? WHERE id=?`, automatic, Now(), parent)
+	return err
+}
+
+// ResumeCheckout closes only the observed checkout request; a sibling may be
+// waiting for an unrelated decision on the same parent.
+func (s *Store) ResumeCheckout(in InputRequest) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := Now()
+	res, err := tx.Exec(`UPDATE input_requests SET status='resolved',response='checkout available',resolved_at=? WHERE id=? AND status='open' AND summary=?`, now, in.ID, in.Summary)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n == 0 {
+		return err
+	}
+	if in.SubtaskID != "" {
+		if _, err = tx.Exec(`UPDATE subtasks SET needs_input=0, merge_requested=1,updated_at=?
+			WHERE id=? AND status='merge_pending' AND NOT EXISTS (SELECT 1 FROM input_requests WHERE subtask_id=? AND status='open')`, now, in.SubtaskID, in.SubtaskID); err != nil {
+			return err
+		}
+	}
+	if _, err = tx.Exec(`UPDATE parents SET needs_input=EXISTS(SELECT 1 FROM input_requests WHERE parent_id=? AND status='open'),
+		merge_requested=CASE WHEN status='merge_pending' AND ?='' THEN 1 ELSE merge_requested END,updated_at=? WHERE id=?`, in.ParentID, in.SubtaskID, now, in.ParentID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

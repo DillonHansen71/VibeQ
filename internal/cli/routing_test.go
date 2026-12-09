@@ -16,6 +16,7 @@ import (
 func writeRouteConfig(t *testing.T, repo, parentCheck string) {
 	t.Helper()
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 1
 	cfg.Commands.Review = []string{"true"}
 	cfg.Commands.Acceptance = []string{"true"}

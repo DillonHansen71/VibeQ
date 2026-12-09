@@ -159,6 +159,9 @@ func loop(ctx context.Context, repo string, forever bool, stopWhenIdle func() bo
 }
 
 func tick(ctx context.Context, st *store.Store, repo string) (bool, error) {
+	if err := resumeCheckoutMerges(st, repo); err != nil {
+		return false, err
+	}
 	dispatched, err := dispatchDue(st, repo)
 	if err != nil {
 		return false, err
@@ -386,7 +389,7 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		if err := st.SkipPhases(task.ID, "", task.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
 		}
-		return st.SetStatus(task.ID, "merge_pending")
+		return st.ReadyToMerge(task.ID, "", false)
 	}
 	reviewed, ok, err := st.PassedCommit(task.ID, "model_review")
 	if err != nil {
@@ -406,7 +409,7 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 			return retryCandidate(ctx, st, repo, task, cfg, err)
 		}
 	}
-	return st.SetStatus(task.ID, "merge_pending")
+	return st.ReadyToMerge(task.ID, "", cfg.AutoMerge)
 }
 
 // A failed candidate phase with retries left can dispatch the configured

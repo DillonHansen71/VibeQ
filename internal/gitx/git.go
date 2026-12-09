@@ -1,5 +1,5 @@
 // Package gitx is the git boundary for vibeQ.
-// Commands that change a worktree refuse paths outside .vibeq/worktrees.
+// Work and rework use private worktrees. Landing can fast-forward a clean target checkout.
 package gitx
 
 import (
@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"vibeq/internal/paths"
@@ -106,9 +107,65 @@ func BranchCheckouts(repo, branch string) ([]Checkout, error) {
 	for _, path := range paths {
 		porcelain, dirty, err := statusPorcelain(path)
 		if err != nil {
-			porcelain = err.Error()
+			return nil, err
+		}
+		if !dirty {
+			dir, err := run(gitBare(path, "rev-parse", "--absolute-git-dir"))
+			if err != nil {
+				return nil, err
+			}
+			for _, marker := range []string{"MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "BISECT_START", "rebase-merge", "rebase-apply", "sequencer", "index.lock"} {
+				_, err := os.Stat(filepath.Join(dir, marker))
+				if err == nil {
+					porcelain = "Git operation in progress (" + marker + ")"
+					dirty = true
+					break
+				}
+				if !os.IsNotExist(err) {
+					return nil, err
+				}
+			}
 		}
 		result = append(result, Checkout{Path: path, Dirty: dirty, Porcelain: porcelain})
+	}
+	// Rebase and bisect can temporarily detach HEAD while reserving a branch.
+	// Their worktree-local metadata still names the ref the user is operating on.
+	common, err := run(gitBare(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+	if err != nil {
+		return nil, err
+	}
+	dirs := []string{common}
+	linked, err := os.ReadDir(filepath.Join(common, "worktrees"))
+	if err != nil && !os.IsNotExist(err) {
+		return nil, err
+	}
+	for _, entry := range linked {
+		if entry.IsDir() {
+			dirs = append(dirs, filepath.Join(common, "worktrees", entry.Name()))
+		}
+	}
+	for _, dir := range dirs {
+		for _, marker := range []string{"rebase-merge/head-name", "rebase-apply/head-name", "BISECT_START", "rebase-merge/update-refs"} {
+			data, err := os.ReadFile(filepath.Join(dir, marker))
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return nil, err
+			}
+			reserved := slices.Contains(strings.Split(strings.TrimSpace(string(data)), "\n"), "refs/heads/"+branch)
+			if !reserved && !(marker == "BISECT_START" && strings.TrimSpace(string(data)) == branch) {
+				continue
+			}
+			location := dir
+			if dir != common {
+				if file, err := os.ReadFile(filepath.Join(dir, "gitdir")); err == nil {
+					location = filepath.Dir(strings.TrimSpace(string(file)))
+				}
+			}
+			result = append(result, Checkout{Path: location, Dirty: true, Porcelain: "Git operation in progress (" + marker + ")"})
+			break
+		}
 	}
 	return result, nil
 }
@@ -133,7 +190,7 @@ func BranchCheckoutPaths(repo, branch string) ([]string, error) {
 }
 
 func statusPorcelain(worktree string) (string, bool, error) {
-	out, err := run(git(worktree, "status", "--porcelain=v1"))
+	out, err := run(git(worktree, "--no-optional-locks", "status", "--porcelain=v1", "--untracked-files=normal", "--ignore-submodules=none"))
 	if err != nil {
 		return "", false, err
 	}
@@ -269,6 +326,83 @@ func PushBranch(repo, url, branch string) error {
 	return err
 }
 
+// LandBranch sends exactly one update to the local repository. Git's receiver
+// checks the expected ref and updates the index and files of an attached
+// checkout together, including when that checkout is a linked worktree.
+func LandBranch(repo, branch, next, old string) error {
+	ref := "refs/heads/" + branch
+	checkouts, err := BranchCheckouts(repo, branch)
+	if err != nil {
+		return err
+	}
+	policy := "refuse"
+	if len(checkouts) > 0 {
+		if len(checkouts) != 1 || checkouts[0].Dirty {
+			return fmt.Errorf("target checkout became busy before delivery")
+		}
+		if err := protectLocalFiles(checkouts[0].Path, old, next); err != nil {
+			return err
+		}
+		policy = "updateInstead"
+	}
+	// receive-pack has its own configuration; never persist this setting.
+	receiver := "git -c receive.denyCurrentBranch=" + policy + " -c receive.denyNonFastForwards=true -c core.hooksPath=/dev/null receive-pack"
+	_, err = run(git(repo, "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", "push", "--no-verify", "--no-follow-tags", "--recurse-submodules=no", "--receive-pack="+receiver, "--force-with-lease="+ref+":"+old, "--", ".", next+":"+ref))
+	if err != nil {
+		if tip, e := RevParse(repo, ref); e == nil && tip != old {
+			return ErrTipMoved
+		}
+	}
+	return err
+}
+
+// updateInstead protects tracked modifications, but Git may overwrite an
+// ignored file when a new tracked path arrives. Check incoming additions and
+// their ancestors against untracked files, including ignored directories.
+func protectLocalFiles(path, old, next string) error {
+	changed, err := git(path, "diff", "--name-only", "--no-renames", "-z", old, next, "--").Output()
+	if err != nil {
+		return fmt.Errorf("inspect changed paths: %w", err)
+	}
+	names := make(map[string]bool)
+	for name := range strings.SplitSeq(string(changed), "\x00") {
+		names[name] = true
+	}
+	index, err := git(path, "ls-files", "-v", "-z").Output()
+	if err != nil {
+		return fmt.Errorf("inspect checkout index: %w", err)
+	}
+	for item := range strings.SplitSeq(string(index), "\x00") {
+		if len(item) > 2 && names[item[2:]] && (item[0] == 'S' || (item[0] >= 'a' && item[0] <= 'z')) {
+			return fmt.Errorf("checkout hides local changes to %s in %s; inspect its index flags before retrying", item[2:], path)
+		}
+	}
+	added, err := git(path, "diff", "--name-only", "--no-renames", "--diff-filter=A", "-z", old, next, "--").Output()
+	if err != nil {
+		return fmt.Errorf("inspect incoming files: %w", err)
+	}
+	if len(added) == 0 {
+		return nil
+	}
+	local, err := git(path, "ls-files", "--others", "--directory", "-z").Output()
+	if err != nil {
+		return fmt.Errorf("inspect local files in %s: %w", path, err)
+	}
+	incomingNames := strings.Split(strings.TrimSuffix(string(added), "\x00"), "\x00")
+	for entry := range strings.SplitSeq(string(local), "\x00") {
+		name := strings.TrimSuffix(entry, "/")
+		if name == "" {
+			continue
+		}
+		for _, incoming := range incomingNames {
+			if name == incoming || strings.HasPrefix(name, incoming+"/") || strings.HasPrefix(incoming, name+"/") {
+				return fmt.Errorf("landing would overwrite a local path in %s: %s", path, name)
+			}
+		}
+	}
+	return nil
+}
+
 // UpdateRefCAS moves branch only when its current tip is still old.
 func UpdateRefCAS(repo, branch, next, old string) error {
 	ref := "refs/heads/" + branch
@@ -375,21 +509,4 @@ func run(cmd *exec.Cmd) (string, error) {
 		return s, fmt.Errorf("%s: %w (%s)", strings.Join(cmd.Args, " "), err, s)
 	}
 	return s, nil
-}
-
-// DetachCleanTarget releases the indicated branch at its current tip after
-// checking the worktree still matches the user's confirmation.
-func DetachCleanTarget(repo, branch, path string) error {
-	checkouts, err := BranchCheckouts(repo, branch)
-	if err != nil {
-		return err
-	}
-	if len(checkouts) != 1 || checkouts[0].Path != path {
-		return fmt.Errorf("checkout changed; inspect the worktree before retrying")
-	}
-	if checkouts[0].Porcelain != "" {
-		return fmt.Errorf("cannot detach: save local changes and switch the worktree manually")
-	}
-	_, err = run(gitBare(path, "switch", "--detach"))
-	return err
 }

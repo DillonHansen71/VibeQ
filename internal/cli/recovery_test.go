@@ -17,6 +17,7 @@ func conflictRepo(t *testing.T, policy, rework string) (string, string) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.ConflictPolicy = policy
 	cfg.Commands.Work = []string{"sh", "-c", "printf 'task\\n' > README.md"}
@@ -128,6 +129,7 @@ func TestRetryParentResumesSpecialist(t *testing.T) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Review = []string{"true"}
 	cfg.Commands.Acceptance = []string{"true"}
@@ -212,6 +214,7 @@ func TestUnavailableSpecialistSiblingContinues(t *testing.T) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Review = []string{"true"}
 	cfg.Commands.Acceptance = []string{"true"}
@@ -264,6 +267,7 @@ func subtaskConflictRepo(t *testing.T, policy, rework string) (string, string) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.ConflictPolicy = policy
 	cfg.Commands.Review = []string{"true"}
@@ -371,6 +375,7 @@ func TestScheduleSingleOccurrence(t *testing.T) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Work = []string{"sh", "-c", "printf 'scheduled\\n' > marker.txt"}
 	cfg.Commands.Review = []string{"true"}

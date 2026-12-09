@@ -85,7 +85,7 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 		if err := st.SkipPhases(task.ID, sub.ID, sub.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
 		}
-		return st.SetSubtaskStatus(sub.ID, "merge_pending")
+		return st.ReadyToMerge(task.ID, sub.ID, false)
 	}
 	reviewed, ok, err := st.PassedCommitSub(sub.ID, "model_review")
 	if err != nil {
@@ -105,7 +105,7 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 			return retrySubtaskCandidate(st, sub, cfg, err)
 		}
 	}
-	return st.SetSubtaskStatus(sub.ID, "merge_pending")
+	return st.ReadyToMerge(task.ID, sub.ID, cfg.AutoMerge)
 }
 
 func retrySubtaskCandidate(st *store.Store, sub store.Subtask, cfg config.Config, failure error) error {
@@ -172,7 +172,7 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 	}
 	landing, err := gitx.PrepareLanding(repo, sub.BaseCommit, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		if cfg.ConflictPolicy == "rework" {
+		if cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
 			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, sub, tip)
 			if err != nil {
 				return err

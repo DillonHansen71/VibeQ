@@ -84,7 +84,7 @@ func (in InputRequest) RecoveryHint() string {
 		return "Review the proposed work and acceptance criteria below."
 	}
 	if in.IsCheckoutBlock() {
-		return "In each listed worktree, save local edits and run git switch --detach. Then retry to finish the merge."
+		return "VibeQ resumes automatically when the target has at most one clean checkout. Finish any Git operation and save local changes when ready."
 	}
 	return "Correct the reported problem, then retry the blocked step."
 }

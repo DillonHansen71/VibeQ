@@ -43,7 +43,7 @@ classes: {
 ask: "Merge requested" {class: step}
 queue: "Hold the per-branch queue" {class: step}
 upstream: "Optional upstream fast-forward for a childless parent" {class: git}
-checked: "Target checked out in any worktree?" {class: decision}
+checked: "Target checkout busy or dirty?" {class: decision}
 untouched: "Stay merge pending. Leave the checkout untouched." {class: hold}
 prepare: "Apply the full base-to-candidate change to the expected tip" {class: git}
 conflict: "Conflict?" {class: decision}
@@ -54,7 +54,7 @@ same: "Tip still the expected commit?" {class: decision}
 rebuild: "Prepare a fresh landing on the new tip" {class: step}
 accept: "Verify acceptance on the landing" {class: step}
 row: "Persist the open merge attempt" {class: step}
-cas: "update-ref compare-and-swap" {class: decision}
+cas: "Fast-forward with lease" {class: decision}
 moved: "Tip moved. Rebuild before releasing the queue." {class: step}
 record: "SQLite records delivery once" {class: done}
 publish: "Optional push of this same branch" {class: git}
@@ -73,7 +73,7 @@ same -> rebuild: "no"
 same -> accept: "yes"
 rebuild -> prepare
 accept -> row -> finalcheck
-finalcheck: "Target checked out before ref update?" {class: decision}
+finalcheck: "Target checkout busy before update?" {class: decision}
 finalcheck -> untouched: "yes"
 finalcheck -> cas: "no"
 cas -> moved: "rejected"

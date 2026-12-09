@@ -42,21 +42,19 @@ From the vibeQ source checkout, use Git and Go 1.26.10. This example assumes an 
 go build -o vibeq ./cmd/vibeq
 ./vibeq init
 git branch vibeq-demo
-task_id=$(./vibeq submit --branch vibeq-demo --check 'test -s .vibeq-change.md' 'Add a short change note')
+./vibeq submit --branch vibeq-demo --check 'test -s .vibeq-change.md' 'Add a short change note'
 ./vibeq worker --once
 ./vibeq status
-./vibeq merge "$task_id"
-./vibeq worker --once
 git show vibeq-demo:.vibeq-change.md
 ```
 
-The default work command writes the prompt into `.vibeq-change.md`, and the worker commits it. After the first worker run, the task shows `merge_pending`. After the second, the final Git command prints `Add a short change note`. Replace `commands.work` in `.vibeq/config.json` to run your own harness. Set `commands.review` and `commands.acceptance` to your review and test commands. Both default to `true`.
+The default work command writes the prompt into `.vibeq-change.md`, and the worker commits it. The worker verifies and lands the task in one run. The final Git command prints `Add a short change note`. Replace `commands.work` in `.vibeq/config.json` to run your own harness. Set `commands.review` and `commands.acceptance` to your review and test commands. Both default to `true`.
 
 ## Use the TUI
 
 Run `./vibeq` in a terminal. It opens the prompt and starts a background worker. Closing the TUI leaves the worker processing queued work. Its output goes to `.vibeq/worker.log`.
 
-Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open the mode picker. The current mode is highlighted. Type to filter or use ↑/↓ to move, then press Enter to apply. Tab fills the highlighted suggestion into the prompt. Esc cancels the picker. The same controls work for `/branch`. You can also enter a full command such as `/mode vibes`. The selection applies to subsequent prompts in this TUI session. Every mode waits for an explicit merge.
+Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open the mode picker. The current mode is highlighted. Type to filter or use ↑/↓ to move, then press Enter to apply. Tab fills the highlighted suggestion into the prompt. Esc cancels the picker. The same controls work for `/branch`. You can also enter a full command such as `/mode vibes`. The selection applies to subsequent prompts in this TUI session. Vibes and Vibing tasks merge automatically after the configured checks pass and Git can apply the change cleanly. Vibe MAX requires explicit merge approval because it skips validation.
 
 | Mode | Before work | After work |
 | --- | --- | --- |
@@ -64,10 +62,10 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 | Vibing (default) | Save the checklist and start work automatically. | Run model review and acceptance. |
 | Vibe MAX | Dispatch work directly. | Record review and acceptance as skipped, including checks at merge time. |
 
-1. **Choose a target.** The header starts on the current branch, or the first local branch on a detached HEAD. Use Ctrl+B to cycle branches or enter `/branch vibeq-demo` to select an existing branch by name. The header shows where the target is checked out. Switch that worktree away from the target before merging.
+1. **Choose a target.** The header starts on the current branch, or the first local branch on a detached HEAD. Use Ctrl+B to cycle branches or enter `/branch vibeq-demo` to select an existing branch by name. The header shows where the target is checked out. A clean target checkout receives the landing while staying on the same branch.
 2. **Submit a prompt.** To set a one-time acceptance check, enter `/check test -s .vibeq-change.md`, then type your prompt and press Enter. A successful enqueue clears the prompt and check. A failed enqueue keeps both so you can retry. Enter `/check` alone to clear the override.
-3. **Approve the change.** Press Tab to focus the list, select a task, and press Enter for details. For a childless task, press `m` to request its merge. For a routed parent, use Tab or Shift+Tab to cycle ready children. The footer names the child that `m` will merge. You can approve another child once its dependencies have landed.
-4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. For a single clean checkout, press `d`, review the path and branch, and press `y` to detach HEAD at its current commit and retry. You can also run `git switch --detach` in the listed worktree and press `r`. Once the task lands, switch back to the target branch to see the result. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
+3. **Follow or approve the change.** Press Tab to focus the list, select a task, and press Enter for details. When manual merge approval is enabled, or for Vibe MAX, press `m` to request a childless task’s merge. For a routed parent, use Tab or Shift+Tab to cycle ready children. The footer names the child that `m` will merge. You can approve another child once its dependencies have landed.
+4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. A merge conflict pauses automatic delivery for review. The worker waits while the target checkout has local changes or an active Git operation. It resumes when the checkout becomes available. Work and verification run in private worktrees. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
 
 | Key | Prompt | Task list | Task detail |
 | --- | --- | --- | --- |
@@ -100,7 +98,7 @@ Use `./vibeq --repo /path/to/project <command>` to select another repository. Fr
 | `retry <id>` | Resolve open input for the specified parent or child and resume its blocked work. |
 | `schedule add [--mode mode] [--branch name] [--timezone name] [--missed skip] [--name text] <prompt>` | Store a prompt and make its first occurrence due immediately. |
 
-A schedule keeps one active parent while that parent is queued, running, or awaiting merge. Once it finishes, the next worker tick can start another occurrence. The timezone and missed-run fields are stored as metadata. The current CLI offers no interval or calendar expression.
+A schedule keeps one active parent while that parent is queued, running, or awaiting merge. Completing an occurrence consumes its due time. A later occurrence needs a later due time. The timezone and missed-run fields are stored as metadata. The current CLI offers no interval or calendar expression.
 
 ## Configure the worker
 
@@ -119,6 +117,7 @@ Commands are argument arrays. Use `["sh", "-c", "..."]` for shell expressions. S
 | Setting | Use |
 | --- | --- |
 | `commands.route`, `profiles[].work` | Split a prompt into deliverables and choose work commands by profile. Discovery lists installed harnesses. Configure the executable in the command array to run one. |
+| `auto_merge` | Defaults to `true`. Set to `false` before submission to approve validated merges manually. Tasks submitted by an older worker retain their original approval behavior. |
 | `retry_limit` | Extra automatic attempts after a phase failure. The default is one. |
 | `conflict_policy`, `commands.rework` | The default `needs_input` pauses on a merge conflict. Set the policy to `rework` and supply a command to resolve the conflicted cherry-pick. |
 | `remote.url`, `remote.base`, `remote.upstream` | Opt into fetching an upstream base and fast-forwarding an available target during a childless parent merge. |

@@ -19,13 +19,13 @@ The CLI prints the task id. The TUI flashes `queued <id>`. The parent is childle
 
 Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes router receives recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. Vibing dispatches automatically with a checklist. Vibe MAX dispatches automatically and records verification as skipped on the candidate and landing, including the final parent check.
 
-A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. When that parent leaves those states, the row is still due, and the next tick creates another parent on the same branch. Later ticks dispatch runnable work.
+A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. After completion the worker waits for a later due time.
 
 ## One deliverable
 
 With no route command, or with a route result of zero or one deliverable, the parent stays childless. It owns the candidate, the phases, and the merge attempt.
 
-![Sequence from submit through work, review, acceptance, an explicit merge, and one delivery transaction.](diagrams/childless-sequence.svg)
+![Sequence from submit through work, review, acceptance, a merge, and one delivery transaction.](diagrams/childless-sequence.svg)
 
 Source: [`diagrams/childless-sequence.d2`](diagrams/childless-sequence.d2).
 
@@ -33,7 +33,7 @@ The worktree is `.vibeq/worktrees/work-<id>`, detached at the snapshotted base. 
 
 Model review is `commands.review` in that worktree, recorded as phase `model_review`. If review leaves the worktree dirty, the task needs input with the summary `model review changed the worktree`. Acceptance is `commands.acceptance`, or the `--check` command stored on the task. A passing result is reused only when the commit id and the criteria hash both match.
 
-The candidate is the final worktree commit. A harness can create several commits from the recorded base. The landing commit is a separate step, taken only after you merge.
+The candidate is the final worktree commit. A harness can create several commits from the recorded base. The landing commit is a separate step, taken when the merge is dispatched.
 
 ### Harness environment
 
@@ -82,7 +82,7 @@ A dependency is satisfied when the earlier subtask has status `complete`, which 
 
 For each child, the worker runs the selected profile's work command, falling back to `commands.work`. Review uses `commands.review`. The child enters `merge_pending` when review and acceptance pass for its current candidate. While a dependency or approval is pending, the worker can pick another parent with runnable work.
 
-**Approve one deliverable at a time.** In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
+**Manual merge approval.** Validated children land automatically by default. For Vibe MAX or tasks submitted with `auto_merge: false`, approve one deliverable at a time. In the TUI, open the parent, use Tab or Shift+Tab to select a ready child, then press `m` to request the merge named in the footer. From the CLI, find the child ID in `vibeq status --json` and run `vibeq merge <subtask-id>`. The detail view counts how many children have landed. If the final child is blocked, earlier deliveries remain on the branch.
 
 ### Which checks run?
 
@@ -116,21 +116,21 @@ You merge from the CLI or with `m`. That only sets a flag. The worker performs t
 
 Source: [`diagrams/landing.d2`](diagrams/landing.d2).
 
-The chart is the parent merge. A subtask merge uses the same checkout check, cherry-pick, conflict policy, acceptance command, and compare-and-swap. The upstream fast-forward runs on the parent merge only.
+The chart is the parent merge. A subtask merge uses the same checkout check, cherry-pick, conflict policy, acceptance command, and compare-and-swap. The upstream fast-forward runs on the parent merge only. The manual-approval examples also apply to Vibe MAX.
 
 The queue is one lock per target branch, held from preparation through the ref update, acceptance included. A rebuild loops in that same pass. After six attempts the task needs input with the summary `target branch kept moving`.
 
 **Upstream.** When the task snapshot has `remote.upstream`, a non-empty `remote.url`, and `remote.base`, the worker fetches `refs/heads/<base>` into `refs/remotes/vibeq/<base>`. If the remote commit is a strict descendant of the local tip, the worker checks whether the target is checked out before attempting the fast-forward with compare-and-swap. Equal tips and diverged histories leave the branch where it is. If that fast-forward changes the tip out from under an open merge attempt, the attempt is marked for rebuild and a new landing is prepared on the new tip.
 
-**Checked out.** If any worktree has the target branch checked out, clean or dirty, the task stays `merge pending`. The needs-input summary names the branch and the worktree path. The queue is released. The checkout, including a dirty index and working tree, is left as it is. Retry after you leave that checkout.
+**Attached checkouts.** A single clean target checkout advances in place. Local edits, an active Git operation, or multiple checkouts of the same target keep delivery pending. The worker rechecks these blockers and resumes automatically, including requests persisted by older versions.
 
 **Prepare.** The worker represents the full change from the recorded base to the reviewed tree as one commit. A candidate with a single parent equal to the recorded base already has this form. When the target advances, the worker cherry-picks the full change onto the expected tip in `.vibeq/worktrees/merge-<id>`. Acceptance evidence records the resulting landing commit.
 
-**Conflicts.** Any policy other than `rework` needs input with the summary `merge conflict`. Policy `rework` runs `commands.rework` in the merge worktree on the conflicted cherry-pick. A missing rework command needs input with `rework command is not configured`. This path requires `commands.rework` for both a parent and a subtask. A failed rework is retried until `retry_limit` is exhausted, then the summary is `rework exhausted` and the cherry-pick is aborted. A successful rework commits a dirty tree and returns that commit. Its first parent is the expected tip. Acceptance and compare-and-swap then run as usual.
+**Conflicts.** Automatic delivery pauses on a conflict. For tasks using explicit merge approval, any policy other than `rework` needs input with the summary `merge conflict`. Policy `rework` runs `commands.rework` in the merge worktree on the conflicted cherry-pick. A missing rework command needs input with `rework command is not configured`. This path requires `commands.rework` for both a parent and a subtask. A failed rework is retried until `retry_limit` is exhausted, then the summary is `rework exhausted` and the cherry-pick is aborted. A successful rework commits a dirty tree and returns that commit. Its first parent is the expected tip. Acceptance and compare-and-swap then run as usual.
 
 **Acceptance on the landing.** Model review stays bound to the reviewed candidate. If the landing has the same commit ID and acceptance criterion as a passing candidate, the worker records the reused evidence. A different landing commit runs the acceptance command again.
 
-**Compare-and-swap.** The worker persists the expected tip and landing commit in an open merge attempt. It checks again for a checkout before the final ref update. `git update-ref` moves `refs/heads/<branch>` to the landing only if it still points at the expected tip. A rejected update is marked for rebuild before the queue is released, and the next loop prepares a landing whose first parent is the new tip.
+**Compare-and-swap.** The worker persists the expected tip and landing commit in an open merge attempt. It checks again for a checkout before the final ref update. A local Git push using an explicit lease and the receiver’s `updateInstead` behavior moves `refs/heads/<branch>` to the landing only if it still points at the expected tip. A rejected update is marked for rebuild before the queue is released, and the next loop prepares a landing whose first parent is the new tip.
 
 **Record.** After the ref moves, one SQLite transaction records the delivery and completes the task (or the subtask). The worktree `work-<id>` and the merge worktree `merge-<id>` are removed. For a parent, completion means the landing is on the branch. For a subtask, the parent completes only when no required subtask remains and the parent check, if any, has passed.
 
@@ -160,7 +160,7 @@ That covers a stop in the window after the ref update and before the SQLite tran
 |---|---|
 | `after_route` | After the routing transaction, before a harness starts |
 | `before_ref_update` | After the merge-attempt row, before `update-ref` |
-| `after_ref_update` | After `update-ref`, before the delivery transaction |
+| `after_ref_update` | After the branch update, before the delivery transaction |
 | `move_tip_before_cas` | Moves the tip once, so compare-and-swap fails and the landing is rebuilt |
 
 ## Regenerate the charts

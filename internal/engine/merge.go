@@ -87,7 +87,7 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	}
 	landing, err := gitx.PrepareLanding(repo, task.BaseCommit, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		if cfg.ConflictPolicy == "rework" {
+		if cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
 			landing, err = reworkConflict(ctx, st, repo, task, cfg, tip)
 			if err != nil {
 				return err
@@ -198,18 +198,27 @@ func casAndFinish(st *store.Store, repo string, task store.Parent, attemptID, la
 			return err
 		}
 	}
-	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
-		if workID != task.ID {
-			return blockSub(st, store.Subtask{ID: workID, ParentID: task.ID}, "merge", "merge", summary, evidence)
+	blockCheckout := func() error {
+		if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+			if workID != task.ID {
+				return blockSub(st, store.Subtask{ID: workID, ParentID: task.ID}, "merge", "merge", summary, evidence)
+			}
+			return block(st, task.ID, "merge", "merge", summary, evidence)
 		}
-		return block(st, task.ID, "merge", "merge", summary, evidence)
+		return nil
 	}
-	if err := gitx.UpdateRefCAS(repo, task.TargetBranch, landing, expected); err != nil {
+	if err := blockCheckout(); err != nil {
+		return err
+	}
+	if err := gitx.LandBranch(repo, task.TargetBranch, landing, expected); err != nil {
 		if errors.Is(err, gitx.ErrTipMoved) {
 			if err := st.MarkRebuild(attemptID, task.TargetBranch); err != nil {
 				return err
 			}
 			return errRebuild
+		}
+		if blocked := blockCheckout(); blocked != nil {
+			return blocked
 		}
 		return err
 	}
@@ -292,7 +301,7 @@ func checkoutBlock(repo, branch string) (string, string, bool) {
 	if err != nil {
 		return "could not inspect worktrees", err.Error(), true
 	}
-	if len(cos) == 0 {
+	if len(cos) == 0 || (len(cos) == 1 && !cos[0].Dirty) {
 		return "", "", false
 	}
 	locs := make([]string, 0, len(cos))
@@ -307,4 +316,27 @@ func checkoutBlock(repo, branch string) (string, string, bool) {
 	}
 	summary := fmt.Sprintf("target branch %s is checked out at %s", branch, strings.Join(locs, ", "))
 	return summary, evidence.String(), true
+}
+
+// Recheck pending checkout requests, including requests saved by older workers.
+func resumeCheckoutMerges(st *store.Store, repo string) error {
+	inputs, err := st.ListOpenInputs()
+	if err != nil {
+		return err
+	}
+	for _, in := range inputs {
+		if !in.IsCheckoutBlock() {
+			continue
+		}
+		task, err := st.GetParent(in.ParentID)
+		if err != nil {
+			return err
+		}
+		if _, _, blocked := checkoutBlock(repo, task.TargetBranch); !blocked {
+			if err := st.ResumeCheckout(in); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

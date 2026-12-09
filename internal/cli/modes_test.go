@@ -116,6 +116,7 @@ func TestMaxSkipsVerificationThroughLanding(t *testing.T) {
 func TestApprovedPlanRechecksReworkedCandidate(t *testing.T) {
 	repo := initRepo(t)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.Commands.Acceptance = []string{"test", "-f", "fix"}
 	cfg.Commands.Rework = []string{"touch", "fix"}
 	if err := config.Save(repo, cfg); err != nil {
@@ -146,6 +147,7 @@ func TestApprovedPlanRechecksReworkedCandidate(t *testing.T) {
 func TestVibesSingleDeliverableUsesApprovedInstructionsAndChecks(t *testing.T) {
 	repo := initRepo(t)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.Commands.Route = []string{"echo", `{"deliverables":[{"key":"doc","prompt":"include examples","check":"grep -q examples .vibeq-change.md"}],"parent_check":"false"}`}
 	if err := config.Save(repo, cfg); err != nil {
 		t.Fatal(err)

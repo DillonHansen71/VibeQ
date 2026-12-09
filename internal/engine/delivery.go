@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"log"
 	"strings"
 
@@ -38,7 +39,13 @@ func integrateUpstream(st *store.Store, repo string, task store.Parent, cfg conf
 	if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
 		return false, block(st, task.ID, "merge", "merge", summary, evidence)
 	}
-	if err := gitx.UpdateRefCAS(repo, task.TargetBranch, remote, local); err != nil {
+	if err := gitx.LandBranch(repo, task.TargetBranch, remote, local); err != nil {
+		if errors.Is(err, gitx.ErrTipMoved) {
+			return false, errRebuild
+		}
+		if summary, evidence, blocked := checkoutBlock(repo, task.TargetBranch); blocked {
+			return false, block(st, task.ID, "merge", "merge", summary, evidence)
+		}
 		return false, err
 	}
 	log.Printf("upstream fast-forward %s to %s", task.TargetBranch, short(remote))

@@ -29,32 +29,30 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
-	repo          string
-	branch        string
-	branches      []string
-	checkoutHint  string
-	updateNotice  string
-	childID       string
-	check         string
-	mode          string
-	revision      textinput.Model
-	revisionID    string
-	detachRequest string
-	detachPath    string
-	profile       string
-	discovered    []string
-	focus         int
-	slashChoice   string
-	prompt        textinput.Model
-	snap          store.Snapshot
-	order         []string
-	cursor        int
-	detail        bool
-	scroll        int
-	help          bool
-	flash         string
-	width         int
-	height        int
+	repo         string
+	branch       string
+	branches     []string
+	checkoutHint string
+	updateNotice string
+	childID      string
+	check        string
+	mode         string
+	revision     textinput.Model
+	revisionID   string
+	profile      string
+	discovered   []string
+	focus        int
+	slashChoice  string
+	prompt       textinput.Model
+	snap         store.Snapshot
+	order        []string
+	cursor       int
+	detail       bool
+	scroll       int
+	help         bool
+	flash        string
+	width        int
+	height       int
 }
 
 var (
@@ -218,16 +216,6 @@ func (m *Model) cycleReadyChild(dir int) {
 }
 
 func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
-	if m.detachRequest != "" {
-		if msg.String() == "y" {
-			m.confirmDetach()
-		} else if msg.String() != "esc" && msg.String() != "n" {
-			return m, nil
-		}
-		m.detachRequest = ""
-		m.detachPath = ""
-		return m, nil
-	}
 	if m.revisionID != "" {
 		switch msg.String() {
 		case "esc":
@@ -247,11 +235,6 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "esc", "q":
 		m.detail = false
 		return m, nil
-	case "d":
-		if in, path := m.cleanCheckout(); path != "" {
-			m.detachRequest = in.ID
-			m.detachPath = path
-		}
 	case "a", "e":
 		if request := m.planRequest(); request != "" {
 			if msg.String() == "a" {
@@ -281,34 +264,6 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.retry()
 	}
 	return m, nil
-}
-
-// Only offer an in-app detach for a single clean checkout blocker.
-func (m Model) cleanCheckout() (store.InputRequest, string) {
-	if task := m.selected(); task != nil {
-		ins := inputsFor(m.snap, task.ID)
-		if len(ins) == 1 && ins[0].Phase == "merge" {
-			path, ok := strings.CutSuffix(strings.TrimSuffix(ins[0].Evidence, "\n"), "\nclean checkout")
-			if ok && ins[0].Summary == "target branch "+task.TargetBranch+" is checked out at "+path {
-				return ins[0], path
-			}
-		}
-	}
-	return store.InputRequest{}, ""
-}
-
-func (m *Model) confirmDetach() {
-	m.reload()
-	in, path := m.cleanCheckout()
-	if in.ID != m.detachRequest || path != m.detachPath {
-		m.flash = "Checkout request changed. Review the current blocker."
-		return
-	}
-	if err := gitx.DetachCleanTarget(m.repo, m.selected().TargetBranch, path); err != nil {
-		m.flash = err.Error()
-		return
-	}
-	m.retry()
 }
 
 func (m Model) planRequest() string {
@@ -460,19 +415,6 @@ func (m *Model) retry() {
 		m.flash = "no task selected"
 		return
 	}
-	for _, in := range inputsFor(m.snap, task.ID) {
-		if in.IsCheckoutBlock() {
-			paths, err := gitx.BranchCheckoutPaths(m.repo, task.TargetBranch)
-			if err != nil {
-				m.flash = err.Error()
-				return
-			}
-			if len(paths) > 0 {
-				m.flash = "Still checked out. Open task details to release " + task.TargetBranch + " before retrying."
-				return
-			}
-		}
-	}
 	st, err := store.Open(m.repo)
 	if err != nil {
 		m.flash = err.Error()
@@ -541,7 +483,7 @@ func (m *Model) reload() {
 	if paths, err := gitx.BranchCheckoutPaths(m.repo, m.branch); err != nil {
 		m.checkoutHint = "Could not check branch availability"
 	} else if len(paths) > 0 {
-		m.checkoutHint = "Checked out: switch away before merging · " + strings.Join(paths, ", ")
+		m.checkoutHint = "Target checkout · " + strings.Join(paths, ", ")
 	}
 	if cfg, err := config.Load(m.repo); err == nil {
 		m.discovered = cfg.Discovered
@@ -720,10 +662,6 @@ func (m Model) detailView(width, limit int) string {
 	var lines []string
 	lines = append(lines, titleStyle.Render(oneLine(full.Prompt)))
 	lines = append(lines, mutedStyle.Render(fmt.Sprintf("%s  %s  %s  base %s", full.ID, statusLabel(groupKey(full.Parent)), full.TargetBranch+"  "+full.Mode, shortHash(full.BaseCommit))))
-	if m.detachRequest != "" {
-		text := "Detach HEAD at its current commit in " + m.detachPath + " and retry the merge into " + full.TargetBranch + "?"
-		return lipgloss.NewStyle().Width(width).Render(text)
-	}
 	for _, in := range inputsFor(m.snap, full.ID) {
 		step := in.BlockedTransition
 		for _, sub := range full.Subtasks {
@@ -836,12 +774,6 @@ func (m Model) footer() string {
 	}
 	if m.detail {
 		focus = "detail"
-		if m.detachRequest != "" {
-			return "y detach and retry · n cancel"
-		}
-		if _, path := m.cleanCheckout(); path != "" {
-			return "d detach and retry · r retry after manual switch · esc list"
-		}
 		if m.revisionID != "" {
 			return "enter send revision · esc cancel"
 		}
@@ -849,6 +781,11 @@ func (m Model) footer() string {
 			return "a approve plan · e request changes · ↑↓ scroll · esc list"
 		}
 		if task := m.selected(); task != nil && task.NeedsInput {
+			for _, in := range inputsFor(m.snap, task.ID) {
+				if in.IsCheckoutBlock() {
+					return "Waiting for a clean checkout · automatic retry · esc list"
+				}
+			}
 			return "r retry after fixing blocker · ↑↓ scroll · esc list"
 		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {

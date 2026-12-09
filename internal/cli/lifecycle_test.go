@@ -79,27 +79,12 @@ func TestLocalLifecycle(t *testing.T) {
 	if git(t, repo, "status", "--porcelain=v1") != "" {
 		t.Fatal("expected a clean checkout")
 	}
-	run(t, repo, "merge", beta.ID)
-	runWorker(t, repo, false)
-	blocked := snap(t, repo)
-	beta = taskNamed(t, blocked, "beta")
-	if beta.Status != "merge_pending" || !beta.NeedsInput {
-		t.Fatalf("clean checkout should block merge: %+v", beta.Parent)
-	}
-	if git(t, repo, "rev-parse", "refs/heads/main") != tip {
-		t.Fatal("blocked merge moved the branch")
-	}
-	in := openInput(t, blocked, beta.ID)
-	if !strings.Contains(in.Summary, "checked out") || !strings.Contains(in.Evidence, "clean checkout") {
-		t.Fatalf("input = %+v", in)
-	}
-
 	dirtyPath := filepath.Join(repo, "dirty.txt")
 	if err := os.WriteFile(dirtyPath, []byte("keep me\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	porcelain := git(t, repo, "status", "--porcelain=v1")
-	run(t, repo, "retry", beta.ID)
+	run(t, repo, "merge", beta.ID)
 	runWorker(t, repo, false)
 	body, err := os.ReadFile(dirtyPath)
 	if err != nil {
@@ -208,6 +193,7 @@ func initRepo(t *testing.T) string {
 func writeConfig(t *testing.T, repo string) {
 	t.Helper()
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Work = []string{"sh", "-c", `
 case "$VIBEQ_PROMPT" in

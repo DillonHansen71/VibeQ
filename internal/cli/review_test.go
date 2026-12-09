@@ -3,6 +3,7 @@ package cli_test
 import (
 	"database/sql"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -17,6 +18,7 @@ func TestLandingIncludesAllHarnessCommits(t *testing.T) {
 		t.Run(scenario, func(t *testing.T) {
 			repo := initRepo(t)
 			cfg := config.Default()
+			cfg.AutoMerge = false // Exercise the explicit merge workflow.
 			cfg.Commands.Work = []string{"sh", "-ec", `
 echo one > first
 git add first
@@ -155,5 +157,131 @@ func markLegacySubmission(t *testing.T, repo string) {
 	defer db.Close()
 	if _, err := db.Exec("ALTER TABLE parents DROP COLUMN submitted_check"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestAutomaticLandingProtectsIgnoredFiles(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "switch", "main")
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("notes.txt\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "add", ".gitignore")
+	git(t, repo, "commit", "-m", "ignore private notes")
+	tip := git(t, repo, "rev-parse", "HEAD")
+	file := filepath.Join(repo, "notes.txt")
+	if err := os.WriteFile(file, []byte("private"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Default()
+	cfg.Commands.Work = []string{"sh", "-ec", "echo generated > notes.txt && git add -f notes.txt"}
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "add generated notes")
+	run(t, repo, "worker", "--once")
+	task := taskNamed(t, snap(t, repo), "generated")
+	body, err := os.ReadFile(file)
+	if err != nil || string(body) != "private" || git(t, repo, "rev-parse", "main") != tip || !task.NeedsInput {
+		t.Fatalf("ignored file collision: %q %+v %v", body, task.Parent, err)
+	}
+}
+
+func TestVerifiedChildrenMergeAutomatically(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "switch", "main")
+	writeRouteConfig(t, repo, "test -s ui.txt")
+	git(t, repo, "add", "route.json")
+	git(t, repo, "commit", "-m", "add router plan")
+	cfg, err := config.Load(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.AutoMerge = true
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "--mode", "vibes", notifyPrompt)
+	run(t, repo, "worker", "--once")
+	task := taskNamed(t, snap(t, repo), "notification")
+	if !task.NeedsInput {
+		t.Fatal("plan approval was bypassed")
+	}
+	run(t, repo, "approve", task.ID)
+	run(t, repo, "worker", "--once")
+	task = taskNamed(t, snap(t, repo), "notification")
+	if task.Status != "complete" || task.LandingCommit != git(t, repo, "rev-parse", "HEAD") || git(t, repo, "status", "--porcelain") != "" {
+		t.Fatalf("validated children did not land: %+v", task)
+	}
+	for _, sub := range task.Subtasks {
+		if sub.Status != "complete" {
+			t.Fatalf("pending subtask: %+v", sub)
+		}
+	}
+}
+
+func TestAutomaticScheduleConsumesDueTime(t *testing.T) {
+	repo := initRepo(t)
+	run(t, repo, "schedule", "add", "--branch", "main", "record scheduled note")
+	run(t, repo, "worker", "--once")
+	run(t, repo, "worker", "--once")
+	tasks := snap(t, repo).Tasks
+	if len(tasks) != 1 || tasks[0].Status != "complete" {
+		t.Fatalf("replayed schedule or missing delivery: %+v", tasks)
+	}
+}
+
+func TestAutomaticMergeWaitsOnConflict(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "switch", "main")
+	cfg := config.Default()
+	cfg.Commands.Work = []string{"sh", "-ec", "echo candidate > README.md"}
+	cfg.Commands.Rework = []string{"sh", "-ec", "echo resolved > README.md"}
+	cfg.ConflictPolicy = "rework"
+	if err := config.Save(repo, cfg); err != nil {
+		t.Fatal(err)
+	}
+	run(t, repo, "submit", "update readme")
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("concurrent change\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	git(t, repo, "commit", "-am", "local edit")
+	tip := git(t, repo, "rev-parse", "HEAD")
+	run(t, repo, "worker", "--once")
+	state := snap(t, repo)
+	task := taskNamed(t, state, "readme")
+	if !task.NeedsInput || openInput(t, state, task.ID).Summary != "merge conflict" || git(t, repo, "rev-parse", "HEAD") != tip || git(t, repo, "status", "--porcelain") != "" {
+		t.Fatalf("conflicting change landed or disrupted checkout: %+v", task.Parent)
+	}
+}
+
+func TestAutomaticMergeWaitsForRebase(t *testing.T) {
+	repo := initRepo(t)
+	git(t, repo, "branch", "other", "main")
+	git(t, repo, "switch", "main")
+	write := func(text string) {
+		if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte(text), 0644); err != nil {
+			t.Fatal(err)
+		}
+		git(t, repo, "commit", "-am", text)
+	}
+	write("main edit")
+	tip := git(t, repo, "rev-parse", "main")
+	run(t, repo, "submit", "make a note")
+	git(t, repo, "switch", "other")
+	write("other edit")
+	git(t, repo, "switch", "main")
+	if err := exec.Command("git", "-C", repo, "rebase", "other").Run(); err == nil {
+		t.Fatal("expected a rebase conflict")
+	}
+	run(t, repo, "worker", "--once")
+	task := taskNamed(t, snap(t, repo), "note")
+	if !task.NeedsInput || git(t, repo, "rev-parse", "main") != tip {
+		t.Fatal("delivery advanced a branch reserved by a rebase")
+	}
+	git(t, repo, "rebase", "--abort")
+	run(t, repo, "worker", "--once")
+	if taskNamed(t, snap(t, repo), "note").Status != "complete" || git(t, repo, "branch", "--show-current") != "main" {
+		t.Fatal("delivery did not resume")
 	}
 }

@@ -384,6 +384,8 @@ func status(repo string, args []string) int {
 				}
 				if in.Phase == "plan" {
 					fmt.Printf("  vibeq approve %s or vibeq revise %s <changes>\n", task.ID, task.ID)
+				} else if in.IsCheckoutBlock() {
+					fmt.Println(" ", in.RecoveryHint())
 				} else {
 					id := task.ID
 					if in.SubtaskID != "" {

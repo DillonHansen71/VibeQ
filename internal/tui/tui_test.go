@@ -72,6 +72,11 @@ func initRepo(t *testing.T) string {
 	git(t, dir, "add", "README.md")
 	git(t, dir, "commit", "-m", "init")
 	git(t, dir, "switch", "--detach")
+	cfg := config.Default()
+	cfg.AutoMerge = false
+	if err := config.Save(dir, cfg); err != nil {
+		t.Fatal(err)
+	}
 	return dir
 }
 
@@ -128,39 +133,18 @@ func state(t *testing.T, repo string) store.Snapshot {
 	return snap
 }
 
-func TestAttachedTargetWarnsThenLandsAfterSwitch(t *testing.T) {
+func TestValidatedTaskAutoLandsInAttachedCheckout(t *testing.T) {
 	repo := initRepo(t)
+	if err := config.Save(repo, config.Default()); err != nil {
+		t.Fatal(err)
+	}
 	git(t, repo, "switch", "main")
-	git(t, repo, "branch", "feature")
-	tip := git(t, repo, "rev-parse", "main")
 	m := tui.New(repo)
-	if !strings.Contains(m.View(), "switch away before merging") {
-		t.Fatalf("missing initial checkout hint:\n%s", m.View())
-	}
-	submit(&m, "/branch feature")
-	if strings.Contains(m.View(), "switch away before merging") {
-		t.Fatal("checkout hint stayed on an available branch")
-	}
-	submit(&m, "/branch main")
 	submit(&m, "attached task")
 	work(t, repo)
-	press(&m, tea.KeyTab)
-	typeText(&m, "g")
-	typeText(&m, "m")
-	work(t, repo)
-	if !state(t, repo).Tasks[0].NeedsInput || git(t, repo, "rev-parse", "main") != tip {
-		t.Fatal("worker did not preserve the attached branch")
-	}
-	git(t, repo, "switch", "--detach")
-	typeText(&m, "g")
-	if strings.Contains(m.View(), "switch away before merging") {
-		t.Fatal("checkout hint stayed after detach")
-	}
-	typeText(&m, "r")
-	work(t, repo)
 	task := state(t, repo).Tasks[0]
-	if task.Status != "complete" || git(t, repo, "rev-parse", "main") != task.LandingCommit {
-		t.Fatalf("retry did not land: %+v", task.Parent)
+	if task.Status != "complete" || git(t, repo, "branch", "--show-current") != "main" || git(t, repo, "rev-parse", "HEAD") != task.LandingCommit || git(t, repo, "status", "--porcelain") != "" {
+		t.Fatalf("attached target did not advance cleanly: %+v", task)
 	}
 }
 
@@ -198,6 +182,7 @@ func TestDraftAndNextCheckSurviveFailureAndClearOnSuccess(t *testing.T) {
 func TestApproveSelectedChildrenFromDetail(t *testing.T) {
 	repo := initRepo(t)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.Commands.Route = []string{"echo", `{"deliverables":[{"key":"api","prompt":"api"},{"key":"ui","prompt":"ui"}]}`}
 	cfg.Commands.Work = []string{"sh", "-ec", `
 echo first > "$VIBEQ_PROMPT-first"
@@ -320,43 +305,24 @@ func TestReviseAndApprovePlanFromDetail(t *testing.T) {
 	}
 }
 
-func TestDetachAndRetryFromDetail(t *testing.T) {
+func TestExistingCheckoutRequestResumesAutomatically(t *testing.T) {
 	repo := initRepo(t)
 	git(t, repo, "switch", "main")
 	m := tui.New(repo)
 	submit(&m, "a change")
 	work(t, repo)
-	press(&m, tea.KeyTab)
-	typeText(&m, "g")
-	typeText(&m, "m")
-	work(t, repo)
-	typeText(&m, "g")
-	press(&m, tea.KeyEnter)
-	if !strings.Contains(m.View(), "d detach and retry") {
-		t.Fatal(m.View())
-	}
-	typeText(&m, "d")
-	typeText(&m, "n")
-	if git(t, repo, "branch", "--show-current") != "main" {
-		t.Fatal("cancel detached HEAD")
-	}
-	typeText(&m, "d")
-	path := filepath.Join(repo, "local.txt")
-	if err := os.WriteFile(path, []byte("local edits"), 0644); err != nil {
+	task := state(t, repo).Tasks[0]
+	st, err := store.Open(repo)
+	if err != nil {
 		t.Fatal(err)
 	}
-	typeText(&m, "y")
-	if git(t, repo, "branch", "--show-current") != "main" || !state(t, repo).Tasks[0].NeedsInput {
-		t.Fatal("dirty checkout detached or retried")
-	}
-	if err := os.Remove(path); err != nil {
+	defer st.Close()
+	if err := st.OpenInput(store.InputRequest{ParentID: task.ID, Phase: "merge", BlockedTransition: "merge", Summary: "target branch main is checked out at " + repo, Evidence: repo + "\nclean checkout\n"}); err != nil {
 		t.Fatal(err)
 	}
-	typeText(&m, "d")
-	typeText(&m, "y")
 	work(t, repo)
-	if git(t, repo, "branch", "--show-current") != "" || state(t, repo).Tasks[0].Status != "complete" {
-		t.Fatal("confirmed checkout did not land")
+	if git(t, repo, "branch", "--show-current") != "main" || state(t, repo).Tasks[0].Status != "complete" {
+		t.Fatal("old checkout request did not resume")
 	}
 }
 

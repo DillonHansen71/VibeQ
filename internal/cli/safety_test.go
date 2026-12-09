@@ -223,7 +223,7 @@ func TestCompareAndSwapRebuild(t *testing.T) {
 	prove(t, "rebuild after a moved tip")
 }
 
-// TestSecondWorktreeCheckout leaves a checked-out target, clean and dirty, pending.
+// A dirty linked checkout waits, then fast-forwards in place once clean.
 func TestSecondWorktreeCheckout(t *testing.T) {
 	exitIfChild()
 	repo := initRepo(t)
@@ -237,27 +237,11 @@ func TestSecondWorktreeCheckout(t *testing.T) {
 
 	other := filepath.Join(t.TempDir(), "checkout")
 	git(t, repo, "worktree", "add", other, "main")
-	run(t, repo, "merge", task.ID)
-	runWorker(t, repo, false)
-
-	blocked := snap(t, repo)
-	task = taskNamed(t, blocked, "alpha")
-	if task.Status != "merge_pending" || !task.NeedsInput {
-		t.Fatalf("second worktree should block merge: %+v", task.Parent)
-	}
-	if git(t, repo, "rev-parse", "refs/heads/main") != tip {
-		t.Fatal("blocked merge moved the branch")
-	}
-	in := openInput(t, blocked, task.ID)
-	if !strings.Contains(in.Summary, "checked out") || !strings.Contains(in.Evidence, other) || !strings.Contains(in.Evidence, "clean checkout") {
-		t.Fatalf("input = %+v", in)
-	}
-
 	dirtyPath := filepath.Join(other, "local.txt")
 	if err := os.WriteFile(dirtyPath, []byte("keep me\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run(t, repo, "retry", task.ID)
+	run(t, repo, "merge", task.ID)
 	runWorker(t, repo, false)
 	body, err := os.ReadFile(dirtyPath)
 	if err != nil {
@@ -275,20 +259,18 @@ func TestSecondWorktreeCheckout(t *testing.T) {
 	}
 	prove(t, "checkout left untouched")
 
-	git(t, other, "switch", "--detach")
-	run(t, repo, "retry", task.ID)
+	if err := os.Remove(dirtyPath); err != nil {
+		t.Fatal(err)
+	}
 	runWorker(t, repo, false)
-	if git(t, repo, "rev-parse", "refs/heads/main") == tip {
-		t.Fatal("merge did not land after the second worktree detached")
-	}
 	done := taskNamed(t, snap(t, repo), "alpha")
-	if done.Status != "complete" {
-		t.Fatalf("status after detach: %s", done.Status)
+	if done.Status != "complete" || git(t, other, "branch", "--show-current") != "main" || git(t, other, "status", "--porcelain") != "" || git(t, other, "rev-parse", "HEAD") != done.LandingCommit {
+		t.Fatalf("linked checkout did not fast-forward: %+v", done.Parent)
 	}
-	body, err = os.ReadFile(dirtyPath)
-	if err != nil || string(body) != "keep me\n" {
-		t.Fatalf("detached worktree file did not survive: %v %q", err, body)
+	if git(t, repo, "branch", "--show-current") != "" {
+		t.Fatal("unrelated checkout changed branches")
 	}
+
 }
 
 // TestFailingAcceptance keeps the branch at its base when the check command fails.
@@ -297,6 +279,7 @@ func TestFailingAcceptance(t *testing.T) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Work = []string{"sh", "-c", "printf 'alpha\\n' > alpha.txt"}
 	cfg.Commands.Review = []string{"true"}
@@ -332,6 +315,7 @@ func TestConfigSnapshotHeld(t *testing.T) {
 	repo := initRepo(t)
 	logOnFail(t, repo)
 	cfg := config.Default()
+	cfg.AutoMerge = false // Exercise the explicit merge workflow.
 	cfg.RetryLimit = 0
 	cfg.Commands.Work = []string{"sh", "-c", "printf 'from-snapshot\\n' > marker.txt"}
 	cfg.Commands.Review = []string{"true"}
