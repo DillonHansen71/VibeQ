@@ -32,9 +32,16 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := respondPlanTx(tx, parent, expectedRequest, feedback); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func respondPlanTx(tx *sql.Tx, parent, expectedRequest, feedback string) error {
 	var request, plan, transition string
 	var matches int
-	err = tx.QueryRow(`SELECT id,evidence,blocked_transition,count(*) OVER () FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition='rework_plan') AND status='open' AND (?='' OR id=?) ORDER BY created_at LIMIT 1`, parent, parent, expectedRequest, expectedRequest).Scan(&request, &plan, &transition, &matches)
+	err := tx.QueryRow(`SELECT id,evidence,blocked_transition,count(*) OVER () FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition='rework_plan') AND status='open' AND (?='' OR id=?) ORDER BY created_at LIMIT 1`, parent, parent, expectedRequest, expectedRequest).Scan(&request, &plan, &transition, &matches)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fmt.Errorf("no plan awaiting approval")
 	}
@@ -52,7 +59,7 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 		if _, err = tx.Exec(`UPDATE input_requests SET status=?,response=? WHERE id=?`, status, response, request); err != nil {
 			return err
 		}
-		return tx.Commit()
+		return nil
 	}
 	now := Now()
 	response := "approved"
@@ -82,7 +89,7 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 	if _, err := tx.Exec(`UPDATE parents SET needs_input=0,updated_at=? WHERE id=?`, now, parent); err != nil {
 		return err
 	}
-	return tx.Commit()
+	return nil
 }
 
 func (in InputRequest) WorkerActivity() string {

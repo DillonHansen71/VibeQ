@@ -22,6 +22,12 @@ import (
 // Native planners receive the same repository, history and discussion context
 // as a project-supplied planner command.
 func planWithHarness(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, commit, topic string, stream *tasklog.Writer) (string, error) {
+	return planningTurn(ctx, st, repo, task, cfg, commit, topic, stream, false)
+}
+
+// Discussion turns share the selected planning assistant and its read-only
+// checkout, but ask for a decision instead of an implementation plan.
+func planningTurn(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, commit, topic string, stream *tasklog.Writer, discussion bool) (string, error) {
 	defer stream.Close()
 	usage := map[string]int64{}
 	defer recordUsage(st, task.ID, usage)
@@ -35,7 +41,11 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 	}
 	defer gitx.RemoveWorktree(repo, dir)
 	instruction := "Use your built-in planning tool to develop a concrete implementation or repair plan. Inspect the repository. Do not implement changes. Respond to the latest feedback and return the proposed steps and verification in plain text.\n\nTask:\n" + task.Prompt + "\n\nRecent tasks on " + task.TargetBranch + ":\n" + history + "\n\n" + topic
-	instruction = withInstructions(instruction, cfg.Prompts["plan"])
+	if discussion {
+		instruction = "Help the user decide how to continue this paused task. Read the project if needed. Do not change any files.\n" + topic + "\nRecent project tasks:\n" + history
+	} else {
+		instruction = withInstructions(instruction, cfg.Prompts["plan"])
+	}
 	argv := cfg.Commands.Plan
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
 	defer cancel()
@@ -67,7 +77,10 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 		assignment.Assistant = harness
 		switch filepath.Base(harness) {
 		case "codex":
-			return codexPlan(ctx, dir, instruction, assignment, stream, usage)
+			if !discussion {
+				return codexPlan(ctx, dir, instruction, assignment, stream, usage)
+			}
+			argv = assignment.Invocation(true)
 		case "claude", "grok", "opencode":
 			plan, err := runStructured(ctx, dir, assignment.Invocation(true), envFor(task, commit), instruction, stream, usage, assignment.Model)
 			if err != nil {
@@ -97,11 +110,21 @@ func planWithHarness(ctx context.Context, st *store.Store, repo string, task sto
 	cmd := harnessCommand(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(append(os.Environ(), phaseEnv(envFor(task, commit), cfg, "plan")...), "VIBEQ_TASK_CONTEXT="+history, "VIBEQ_PLAN_REQUEST="+instruction)
+	kind := "plan"
+	if discussion {
+		kind = "discussion"
+	}
+	cmd.Env = append(cmd.Env, "VIBEQ_PLAN_KIND="+kind)
 	cmd.Stdin = strings.NewReader(instruction)
 	var stderr, stdout bytes.Buffer
 	cmd.Stderr = io.MultiWriter(&stderr, stream)
 	cmd.Stdout = io.MultiWriter(&stdout, stream)
 	err = cmd.Run()
+	if discussion && filepath.Base(argv[0]) == "codex" {
+		for model, count := range codexExecUsage(stderr.String(), cfg.Team.For("planning").Model) {
+			usage[model] = count
+		}
+	}
 	if count := parseTokens(stdout.String() + "\n" + stderr.String()); count != nil {
 		usage[cfg.Team.For("planning").Model] = int64(*count)
 	}

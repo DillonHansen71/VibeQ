@@ -37,6 +37,11 @@ func childAcceptance(task store.Parent, cfg config.Config, sub store.Subtask) []
 }
 
 func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config, sub store.Subtask) error {
+	guidance, err := st.RetryGuidance(task.ID, sub.ID)
+	if err != nil {
+		return err
+	}
+	task.Plan += guidance
 	if sub.Status == "queued" {
 		if err := st.SetSubtaskStatus(sub.ID, "running"); err != nil {
 			return err
@@ -163,10 +168,23 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 	}
 	landing, err := gitx.PrepareLanding(repo, sub.BaseCommit, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		if cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
-			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, sub, tip)
+		instructions, lookupErr := conflictRework(st, &cfg, task, sub.ID, sub.CandidateCommit, tip, sub.Profile)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if instructions != "" || cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
+			repairInput := sub
+			if instructions != "" {
+				repairInput.Prompt += "\nAgreed next step: " + instructions
+			}
+			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, repairInput, tip)
 			if err != nil {
 				return err
+			}
+			if instructions != "" {
+				if checkErr := gitx.CheckConflictResolution(repo, tip, landing); checkErr != nil {
+					return blockSub(st, sub, "merge", "merge", "merge conflict", checkErr.Error())
+				}
 			}
 		} else {
 			return blockSub(st, sub, "merge", "merge", "merge conflict", err.Error())

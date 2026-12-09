@@ -34,8 +34,7 @@ func (s *Store) QueueRepair(parent, child, phase, summary, evidence string) erro
 }
 
 func (s *Store) NextRepair(busy []string) (InputRequest, bool, error) {
-	in, err := scanInput(s.db.QueryRow(`SELECT id,parent_id,IFNULL(subtask_id,''),phase,blocked_transition,summary,IFNULL(evidence,''),status,IFNULL(response,''),created_at,IFNULL(resolved_at,'')
-		FROM input_requests WHERE parent_id NOT IN (SELECT value FROM json_each(?)) AND blocked_transition='rework_plan' AND status IN ('planning','approved') ORDER BY created_at LIMIT 1`, busyParents(busy)))
+	in, err := scanInput(s.db.QueryRow(`SELECT `+inputCols+` FROM input_requests WHERE parent_id NOT IN (SELECT value FROM json_each(?)) AND blocked_transition='rework_plan' AND status IN ('planning','approved') ORDER BY created_at LIMIT 1`, busyParents(busy)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return in, false, nil
 	}
@@ -53,12 +52,12 @@ func (s *Store) SetRepairProposal(in InputRequest, evidence string, automatic bo
 	if automatic {
 		status, response = "approved", "automatic"
 	}
-	_, err := s.db.Exec(`UPDATE input_requests SET id=?,status=?,response=?,evidence=? WHERE id=?`, NewID(), status, response, evidence, in.ID)
+	_, err := s.db.Exec(`UPDATE input_requests SET id=?,status=?,response=?,evidence=?,discussion=CASE WHEN discussion='[]' THEN discussion ELSE json_insert(discussion,'$[#]',json_object('role','event','message','A new repair plan is ready.')) END WHERE id=?`, NewID(), status, response, evidence, in.ID)
 	return err
 }
 
 func (s *Store) RepairError(in InputRequest, errMsg string) error {
-	_, err := s.db.Exec(`UPDATE input_requests SET status='open',blocked_transition='repair_error',summary=?,evidence=? WHERE id=?`, errMsg, in.Evidence, in.ID)
+	_, err := s.db.Exec(`UPDATE input_requests SET status='open',blocked_transition='repair_error',summary=?,evidence=?,discussion=CASE WHEN discussion='[]' THEN discussion ELSE json_insert(discussion,'$[#]',json_object('role','event','message','Repair paused again.')) END WHERE id=?`, errMsg, in.Evidence, in.ID)
 	return err
 }
 

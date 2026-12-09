@@ -544,3 +544,10 @@ func ChangedFiles(repo, base, commit string) ([]string, error) {
 	}
 	return files, nil
 }
+
+// Check the rebuilt change for unresolved conflict markers, independently of
+// project whitespace preferences or whether the assistant staged the files.
+func CheckConflictResolution(repo, base, landing string) error {
+	_, err := run(git(repo, "-c", "core.whitespace=-trailing-space,-space-before-tab,-indent-with-non-tab,-tab-in-indent", "diff", "--check", base, landing))
+	return err
+}

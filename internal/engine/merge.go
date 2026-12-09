@@ -88,10 +88,23 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	}
 	landing, err := gitx.PrepareLanding(repo, task.BaseCommit, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
 	if errors.Is(err, gitx.ErrConflict) {
-		if cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
-			landing, err = reworkConflict(ctx, st, repo, task, cfg, tip)
+		instructions, lookupErr := conflictRework(st, &cfg, task, "", task.CandidateCommit, tip, task.Profile)
+		if lookupErr != nil {
+			return lookupErr
+		}
+		if instructions != "" || cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
+			repairInput := task
+			if instructions != "" {
+				repairInput.Prompt += "\nAgreed next step: " + instructions
+			}
+			landing, err = reworkConflict(ctx, st, repo, repairInput, cfg, tip)
 			if err != nil {
 				return err
+			}
+			if instructions != "" {
+				if checkErr := gitx.CheckConflictResolution(repo, tip, landing); checkErr != nil {
+					return block(st, task.ID, "merge", "merge", "merge conflict", checkErr.Error())
+				}
 			}
 		} else {
 			return block(st, task.ID, "merge", "merge", "merge conflict", err.Error())
@@ -343,4 +356,15 @@ func resumeCheckoutMerges(st *store.Store, repo string) error {
 		}
 	}
 	return nil
+}
+
+func conflictRework(st *store.Store, cfg *config.Config, task store.Parent, child, candidate, tip, profile string) (string, error) {
+	instructions, err := st.AgreedConflict(task.ID, child, candidate, tip)
+	if instructions != "" && len(cfg.Commands.Rework) == 0 {
+		cfg.Commands.Rework = findProfile(*cfg, profile).Work
+		if len(cfg.Commands.Rework) == 0 {
+			cfg.Commands.Rework = cfg.Commands.Work
+		}
+	}
+	return instructions, err
 }

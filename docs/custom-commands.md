@@ -56,3 +56,13 @@ For prompts that need both frontend and backend changes, have the router emit tw
 Planning supports Codex (a read-only app-server session in native Plan mode), Claude and Grok (plan permission mode), OpenCode (the plan agent), and Cursor Agent (plan mode). Select one explicitly with `phases.planning.harness` if several are installed. Custom planners receive `VIBEQ_TASK_CONTEXT` and `VIBEQ_PLAN_REQUEST`.
 
 Work commands receive the accepted instructions in `VIBEQ_PLAN` and as part of `VIBEQ_PROMPT`. Use `VIBEQ_TASK_PROMPT` for the work prompt without the appended plan. Harness commands receive `VIBEQ_PROMPT`, `VIBEQ_TASK_ID`, `VIBEQ_BRANCH`, `VIBEQ_BASE`, and `VIBEQ_COMMIT`. Child commands also receive `VIBEQ_PARENT_ID` and `VIBEQ_PROFILE`. A work or rework command can print `VIBEQ_SUMMARY=<one-line outcome>` to show its summary above the changed files in task details. A command can print `VIBEQ_TOKENS=N` to report token usage. VibeQ groups these counts by the model saved for the phase, using **Unknown model** when it has no attribution. Native assistant totals use each harness’s reporting convention. Codex uses the total displayed by its CLI, and Claude Code and Grok include reported cache activity. `/prompts` adds project guidance to the effective phase prompt. Custom planners receive the full instructions on standard input and in `VIBEQ_PLAN_REQUEST`.
+
+## Respond to a paused task with a custom planner
+
+VibeQ uses the planning assistant selected in setup for input conversations. If you supply `commands.plan`, the command receives the request on standard input and in `VIBEQ_PLAN_REQUEST`. For `VIBEQ_PLAN_KIND=plan`, return a plain-text plan as before. For `VIBEQ_PLAN_KIND=discussion`, return a JSON object. The request includes the permitted actions, the original evidence, and the conversation.
+
+```json
+{"message":"The two versions use different headings. Would you like to keep both?","action":"resolve_conflict","proposal":"Keep the new title and use the previous heading as the subtitle.","agreed":false}
+```
+
+Leave `action` and `proposal` empty when you need another answer. Set `agreed` to true only when the latest user message accepts the preceding proposal as written. An unavailable planner or unreadable response leaves the request open.

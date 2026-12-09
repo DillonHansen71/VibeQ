@@ -224,8 +224,14 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		}
 		task.Status = "running"
 	}
+	guidance, err := st.RetryGuidance(task.ID, "")
+	if err != nil {
+		return err
+	}
 	if !task.Routed {
-		if err := routeTask(ctx, st, repo, task, cfg); err != nil {
+		routingTask := task
+		routingTask.Prompt += guidance
+		if err := routeTask(ctx, st, repo, routingTask, cfg); err != nil {
 			return err
 		}
 		if FaultToken(repo) == FaultAfterRoute {
@@ -259,10 +265,11 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 			}
 		}
 		if !started {
+			task.Prompt += guidance
 			return proposePlan(ctx, repo, st, task, cfg, subs)
 		}
 	}
-	task.Plan = approved
+	task.Plan = approved + guidance
 	if task.Mode == config.Vibing {
 		if err := saveChecklist(st, task, childlessConfig(task, cfg)); err != nil {
 			return err

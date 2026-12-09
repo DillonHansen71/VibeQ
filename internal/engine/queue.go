@@ -77,6 +77,15 @@ func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, s
 			if ok {
 				start(in.ParentID, func() error { return processRepair(ctx, st, repo, in) })
 			} else {
+				question, found, err := st.NextDiscussion(busy)
+				if err != nil {
+					return err
+				}
+				if found {
+					start(question.ParentID, func() error { return discussInput(ctx, st, repo, question) })
+					working++
+					continue
+				}
 				task, ok, err := st.NextActionable(busy)
 				if err != nil {
 					return err

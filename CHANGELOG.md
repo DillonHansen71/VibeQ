@@ -4,6 +4,8 @@
 
 ### Added
 
+- Tasks that need input now show a plain-language question from the planning assistant. Press Enter to discuss it and agree on the next step by message or with **a**. Each question keeps its own history across restarts. Custom planning commands can handle these turns with `VIBEQ_PLAN_KIND=discussion`.
+
 - VibeQ now works on two prompts at once by default and merges one ready change at a time across the project. Use `/parallel` to change the work limit while tasks run, and `/merge` to choose automatic or manual merge approval for new Vibes and Vibing tasks.
 
 - The main screen shows project token usage by model. Open `/tokens` for the full list and `/prompts` to customize planning, work, validation, and rework instructions for new tasks.

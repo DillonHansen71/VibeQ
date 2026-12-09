@@ -51,8 +51,8 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 
 1. **Choose a target.** The header starts on the current branch, or the first local branch on a detached HEAD. Use Ctrl+B to cycle branches or enter `/branch vibeq-demo` to select an existing branch by name. A clean target checkout receives the landing while staying on the same branch.
 2. **Submit a prompt.** To set a one-time acceptance check, enter `/check test -s .vibeq-change.md`, then type your prompt and press Enter. A successful enqueue clears the prompt and check. A failed enqueue keeps both so you can retry. Enter `/check` alone to clear the override.
-3. **Open a task.** Press Tab to focus the list, then Enter to see the task name, status, and changed files. Press `a` to accept a pending plan or `e` to discuss changes. Enter sends your feedback and the worker returns a revised proposal. Press `l` for phase and commit details, or `f` to submit a follow-up on the same branch in the same mode. When manual merging is enabled for Vibes or Vibing, use `m` on a ready task or selected child.
-4. **Resolve a blocker.** Open a task marked `needs input` to read the reason and evidence. A merge conflict pauses automatic delivery for review. The worker waits while the target checkout has local changes or an active Git operation. It resumes when the checkout becomes available. Work and verification run in private worktrees. Retrying the parent resumes its blocked children too. Other runnable tasks can progress while one waits for approval.
+3. **Open a task.** Press Tab to focus the list, then Enter to see the task name, status, and changed files. Press Enter to discuss a pending plan, `a` to accept a proposal, or `e` to request a revised plan. Press `l` for phase and commit details, or `f` to submit a follow-up on the same branch in the same mode. When manual merging is enabled for Vibes or Vibing, use `m` on a ready task or selected child.
+4. **Answer a paused task.** Open a task marked **needs input** to see the assistant’s question and proposed next step. Press **Enter** to reply. You can ask “Why is that needed?” or describe what you want changed. Once the proposal looks right, press **a** or reply “Yes, go ahead.” VibeQ saves the conversation and resumes the step you agreed on. Use **Tab** if different parts of the task need separate decisions. Press **l** for technical details or to revisit a finished conversation.
 
 **Work on several prompts at once.** VibeQ starts up to **two tasks at once** by default. Each works in its own checkout. Extra tasks wait for a free slot, and a task waiting for your input frees its slot. Open `/parallel` to pick a limit, or enter a number such as `/parallel 4`. The change applies to this project immediately. Lowering the limit lets active tasks finish.
 
@@ -66,16 +66,16 @@ Type `/` to browse commands. Type `/mo` and press Tab, or enter `/mode`, to open
 
 | Key | Prompt | Task list | Task detail |
 | --- | --- | --- | --- |
-| Enter | Submit prompt or slash command | Open selected task | |
-| Tab | Complete a suggestion or focus the list | Focus prompt | Select next ready child |
-| Shift+Tab | | | Select previous ready child |
+| Enter | Submit prompt or slash command | Open selected task | Reply to the current question or send your message |
+| Tab | Complete a suggestion or focus the list | Focus prompt | Select next question or ready child |
+| Shift+Tab | | | Select previous question or ready child |
 | Esc | Cancel the picker or focus the list | | Return to list |
 | ↑ / ↓ or k / j | | Move selection | Scroll |
-| a / e | | | Approve a plan / discuss changes |
+| a / e | | | Accept the proposed next step / request a revised plan |
 | o | | | Expand recent command output |
 | l / f | | | Toggle activity / submit a follow-up |
 | m | | Request merge or open a routed parent | Request the displayed merge |
-| r | | Retry selected parent | Retry parent |
+| r | | Retry selected parent | Retry the displayed step when the assistant is unavailable |
 | g | | Refresh | |
 | Ctrl+B | Cycle target | Cycle target | |
 | q | | Quit TUI | Return to list |

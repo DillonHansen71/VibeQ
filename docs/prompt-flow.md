@@ -108,6 +108,12 @@ Validation failures in Vibes open a repair proposal immediately. Vibing can plan
 
 A child that needs input sets the parent's needs-input flag, so `status` shows the parent id as `needs input`. Another child that is still runnable keeps running. `vibeq retry <parent id>` clears the open requests and resumes each child that was waiting: `merge pending` children are asked to merge again, and the others return to `running`.
 
+## When a task asks for input
+
+An open input request starts a conversation with the task’s planning assistant. It receives the task, affected deliverable, approved plan, blocker evidence, available actions, and earlier turns for that question. The worker saves each turn in the project database. The TUI shows the current question first and keeps technical evidence under **l**. If the assistant is unavailable, VibeQ saves the pending discussion and shows the available manual controls.
+
+A question or a preference keeps the task paused. An explicit acceptance of the displayed proposal, by message or the **a** key, records the decision and schedules the corresponding step together. A revised scope can return to planning. An agreed repair carries its instructions into rework and validation. A conflict decision applies to the candidate and target revision discussed and runs in a private checkout before delivery. A busy checkout still resumes automatically when it clears. Answers are scoped to one request, including when several children need guidance.
+
 ## Landing
 
 The worker merges automatically by default. With manual merge approval enabled for Vibes or Vibing, use the CLI or press `m` to request delivery.
@@ -126,7 +132,7 @@ The worker picks one eligible parent or child merge at a time across all target 
 
 **Prepare.** The worker represents the full change from the recorded base to the reviewed tree as one commit. A candidate with a single parent equal to the recorded base already has this form. When the target advances, the worker cherry-picks the full change onto the expected tip in `.vibeq/worktrees/merge-<id>`. Acceptance evidence records the resulting landing commit.
 
-**Conflicts.** Automatic delivery pauses on a conflict. For tasks using explicit merge approval, any policy other than `rework` needs input with the summary `merge conflict`. Policy `rework` runs `commands.rework` in the merge worktree on the conflicted cherry-pick. A missing rework command needs input with `rework command is not configured`. This path requires `commands.rework` for both a parent and a subtask. A failed rework is retried until `retry_limit` is exhausted, then the summary is `rework exhausted` and the cherry-pick is aborted. A successful rework commits a dirty tree and returns that commit. Its first parent is the expected tip. Acceptance and compare-and-swap then run as usual.
+**Conflicts.** Automatic delivery pauses on a conflict. For tasks using explicit merge approval, any policy other than `rework` needs input with the summary `merge conflict`. Policy `rework` runs `commands.rework` in the merge worktree on the conflicted cherry-pick. A missing rework command needs input with `rework command is not configured`. When you agree on a conflict resolution in the conversation, VibeQ uses the configured repair command or the task’s work assistant. The decision applies to the two revisions discussed. VibeQ checks the result for conflict markers before delivery. A failed rework is retried until `retry_limit` is exhausted, then the summary is `rework exhausted` and the cherry-pick is aborted. A successful rework commits a dirty tree and returns that commit. Its first parent is the expected tip. Acceptance and compare-and-swap then run as usual.
 
 **Acceptance on the landing.** Model review stays bound to the reviewed candidate. If the landing has the same commit ID and acceptance criterion as a passing candidate, the worker records the reused evidence. A different landing commit runs the acceptance command again.
 

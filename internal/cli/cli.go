@@ -392,6 +392,14 @@ func status(repo string, args []string) int {
 					fmt.Println(" ", activity)
 					continue
 				}
+				if last := in.LastTurn(); last.Role == "assistant" {
+					fmt.Println(" ", last.Message)
+					if last.Proposal != "" {
+						fmt.Println("  Proposed next step ·", last.Proposal)
+					}
+					fmt.Println("  Open the task in VibeQ and press Enter to reply.")
+					continue
+				}
 				fmt.Println(" ", in.Summary)
 				if in.Evidence != "" {
 					fmt.Println(in.Evidence)

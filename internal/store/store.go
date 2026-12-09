@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -101,6 +102,7 @@ type PhaseAttempt struct {
 }
 
 type InputRequest struct {
+	Discussion        []Turn `json:"discussion,omitempty"`
 	SubtaskID         string `json:"subtask_id,omitempty"`
 	ID                string `json:"id"`
 	ParentID          string `json:"parent_id"`
@@ -575,7 +577,7 @@ func (s *Store) OpenInput(in InputRequest) error {
 	defer tx.Rollback()
 	now := Now()
 	var id string
-	err = tx.QueryRow(`SELECT id FROM input_requests WHERE parent_id = ? AND status = 'open' AND blocked_transition = ?`,
+	err = tx.QueryRow(`SELECT id FROM input_requests WHERE parent_id = ? AND subtask_id IS NULL AND status = 'open' AND blocked_transition = ?`,
 		in.ParentID, in.BlockedTransition).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		if in.ID == "" {
@@ -606,9 +608,7 @@ func (s *Store) ListOpenInputs() ([]InputRequest, error) {
 }
 
 func (s *Store) listInputs(includeProcessing bool) ([]InputRequest, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, IFNULL(subtask_id,''), phase, blocked_transition, summary, IFNULL(evidence, ''), status,
-		IFNULL(response, ''), created_at, IFNULL(resolved_at, '')
-		FROM input_requests WHERE status = 'open' OR (? AND status IN ('planning','approved')) ORDER BY created_at`, includeProcessing)
+	rows, err := s.db.Query(`SELECT `+inputCols+` FROM input_requests WHERE status = 'open' OR (? AND status IN ('planning','approved')) ORDER BY created_at`, includeProcessing)
 	if err != nil {
 		return nil, err
 	}
@@ -908,7 +908,11 @@ func scanPhase(row scanner) (PhaseAttempt, error) {
 
 func scanInput(row scanner) (InputRequest, error) {
 	var in InputRequest
-	err := row.Scan(&in.ID, &in.ParentID, &in.SubtaskID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt)
+	var discussion string
+	err := row.Scan(&in.ID, &in.ParentID, &in.SubtaskID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt, &discussion)
+	if err == nil {
+		err = json.Unmarshal([]byte(discussion), &in.Discussion)
+	}
 	return in, err
 }
 
@@ -1065,6 +1069,7 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 `
 
 var alters = []string{
+	`ALTER TABLE input_requests ADD COLUMN discussion TEXT NOT NULL DEFAULT '[]'`,
 	`ALTER TABLE parents ADD COLUMN submitted_check TEXT`,
 	`ALTER TABLE parents ADD COLUMN routed INTEGER NOT NULL DEFAULT 0`,
 	`ALTER TABLE subtasks ADD COLUMN key TEXT NOT NULL DEFAULT ''`,

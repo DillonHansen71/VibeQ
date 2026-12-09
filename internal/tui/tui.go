@@ -55,6 +55,8 @@ type Model struct {
 	mode                     string
 	revision                 textinput.Model
 	revisionID               string
+	replyTo                  store.InputRequest
+	pastDiscussions          []store.InputRequest
 	focus                    int
 	slashChoice              string
 	prompt                   textinput.Model
@@ -234,6 +236,7 @@ func (m *Model) openDetail() {
 		return
 	}
 	m.detail = true
+	m.flash = ""
 	m.planChoice = ""
 	m.activity = false
 	m.outputFull = false
@@ -332,7 +335,11 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					m.flash = "Queued follow-up " + id
 					m.reload()
 				} else {
-					m.respondPlan(m.revisionID, feedback)
+					if strings.HasPrefix(m.revisionID, "chat:") {
+						m.saveDiscussion(m.replyTo, feedback)
+					} else {
+						m.respondPlan(m.revisionID, feedback)
+					}
 				}
 			}
 		default:
@@ -351,6 +358,7 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.refreshOutput()
 	case "l":
 		m.activity = !m.activity
+		m.reload()
 		m.scroll = 0
 	case "f":
 		if task := m.selected(); task != nil {
@@ -361,17 +369,25 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.revision.Width = max(1, m.width-12)
 			return m, m.revision.Focus()
 		}
+	case "enter", "c":
+		if in, ok := m.question(); ok {
+			cmd := m.composeReply(in)
+			return m, cmd
+		}
 	case "a", "e":
-		if request := m.planRequest(); request != "" {
-			if msg.String() == "a" {
-				m.respondPlan(request, "")
-			} else {
-				m.revisionID = request
+		if in, ok := m.question(); ok {
+			last := in.LastTurn()
+			if msg.String() == "a" && last.Role == "assistant" && last.Proposal != "" {
+				m.saveDiscussion(in, "")
+			} else if msg.String() == "e" && (in.Phase == "plan" || in.BlockedTransition == "rework_plan") && last.Role != "user" {
+				m.revisionID = in.ID
 				m.revision = textinput.New()
 				m.revision.Prompt = "Revision> "
 				m.revision.Placeholder = "Describe the changes you want"
 				m.revision.Width = max(1, m.width-12)
 				return m, m.revision.Focus()
+			} else if msg.String() == "a" && (last.Role == "" || last.Role == "notice") && (in.Phase == "plan" || in.BlockedTransition == "rework_plan") {
+				m.respondPlan(in.ID, "")
 			}
 		}
 	case "tab", "shift+tab":
@@ -379,8 +395,10 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if msg.String() == "shift+tab" {
 			dir = -1
 		}
-		if plans := m.pendingPlans(); len(plans) > 1 {
-			m.planChoice = plans[(slices.Index(plans, m.planRequest())+dir+len(plans))%len(plans)]
+		if qs := m.openQuestions(); len(qs) > 1 {
+			current, _ := m.question()
+			i := slices.IndexFunc(qs, func(in store.InputRequest) bool { return in.ID == current.ID })
+			m.planChoice = qs[(i+dir+len(qs))%len(qs)].ID
 			m.scroll = 0
 		} else {
 			m.cycleReadyChild(dir)
@@ -394,37 +412,17 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "m":
 		m.requestMerge()
 	case "r":
-		m.retry()
+		if in, ok := m.question(); ok && in.LastTurn().Role == "notice" && in.Phase != "plan" && in.BlockedTransition != "rework_plan" {
+			m.retryQuestion(in)
+		}
 	}
 	return m, nil
 }
 
-func (m Model) pendingPlans() []string {
-	var ids []string
-	if task := m.selected(); task != nil {
-		for _, in := range inputsFor(m.snap, task.ID) {
-			if in.WorkerActivity() == "" && (in.Phase == "plan" || in.BlockedTransition == "rework_plan") {
-				ids = append(ids, in.ID)
-			}
-		}
-	}
-	return ids
-}
-
-func (m Model) planRequest() string {
-	ids := m.pendingPlans()
-	if slices.Contains(ids, m.planChoice) {
-		return m.planChoice
-	}
-	if len(ids) > 0 {
-		return ids[0]
-	}
-	return ""
-}
-
 func (m *Model) respondPlan(request, feedback string) {
 	task := m.selected()
-	if task == nil || m.planRequest() != request {
+	in, ok := m.question()
+	if task == nil || !ok || in.ID != request {
 		m.flash = "Plan changed. Reopen the current proposal."
 		m.revisionID = ""
 		return
@@ -686,6 +684,12 @@ func (m *Model) reload() {
 			break
 		}
 	}
+	if t := m.selected(); t != nil && m.detail && m.activity {
+		m.pastDiscussions, err = st.PastDiscussions(t.ID)
+		if err != nil {
+			m.flash = err.Error()
+		}
+	}
 	m.refreshSummary()
 	m.refreshOutput()
 }
@@ -734,6 +738,15 @@ func (m Model) View() string {
 		header += "\n" + warnStyle.Render(trunc(oneLine(m.flash), width))
 	}
 	entry := m.prompt.View()
+	if m.focus == focusList && !m.detail && !m.help {
+		if in, ok := m.question(); ok {
+			ask := plainQuestion(in)
+			if last := in.LastTurn(); last.Role == "assistant" {
+				ask = last.Message
+			}
+			entry = warnStyle.Render(trunc("Your input · "+oneLine(outputText(ask)), width))
+		}
+	}
 	if m.detail {
 		entry = ""
 	}
@@ -858,45 +871,23 @@ func (m Model) detailView(width, limit int) string {
 	}
 	var lines []string
 	lines = append(lines, titleStyle.Render(taskName(full.Prompt)), colorStatus(groupKey(full.Parent)).Render(statusLabel(groupKey(full.Parent))+" · "+full.TargetBranch), "")
+	question, open := m.question()
+	if open {
+		lines = append(lines, m.questionLines(question, width)...)
+		lines = append(lines, "")
+	}
 	lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(m.changeSummary), "\n")...)
 	lines = append(lines, "")
 	for _, in := range inputsFor(m.snap, full.ID) {
-		if activity := in.WorkerActivity(); activity != "" {
-			lines = append(lines, activity, in.Summary)
-			continue
+		if action := in.WorkerActivity(); action != "" {
+			lines = append(lines, action)
 		}
-		step := in.BlockedTransition
-		for _, sub := range full.Subtasks {
-			if sub.ID == in.SubtaskID {
-				step = sub.Key + " · " + step
-				break
-			}
+		if m.activity && in.ID == question.ID {
+			lines = append(lines, "Technical details")
+			lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(in.Summary+"\n"+in.Evidence), "\n")...)
 		}
-		details := in.Summary + "\n" + in.RecoveryHint() + "\n" + strings.TrimSpace(in.Evidence)
-		if in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
-			if in.ID != m.planRequest() {
-				continue
-			}
-			evidence := in.Evidence
-			if !m.activity && in.Phase == "plan" {
-				if routing, proposal, ok := strings.Cut(evidence, "\nImplementation plan\n"); ok {
-					evidence = proposal + "\n\n" + routing
-				}
-			}
-			if !m.activity && in.BlockedTransition == "rework_plan" {
-				if i := strings.LastIndex(evidence, "Rework plan\n"); i >= 0 {
-					evidence = evidence[i:]
-				}
-			}
-			details = in.Summary + "\n" + evidence
-			if in.SubtaskID != "" {
-				details = step + "\n" + details
-			}
-		}
-		lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(strings.TrimSpace(details)), "\n")...)
-		lines = append(lines, "")
 	}
-	if !m.activity && (m.output != "" || full.Status == "running" || full.Status == "queued") {
+	if !open && !m.activity && (m.output != "" || full.Status == "running" || full.Status == "queued") {
 		label := "Task output"
 		if activeTask(*full) {
 			label = "Live output"
@@ -908,6 +899,13 @@ func (m Model) detailView(width, limit int) string {
 		lines = append(lines, "")
 	}
 	if m.activity {
+		for _, past := range m.pastDiscussions {
+			lines = append(lines, titleStyle.Render("Previous discussion · "+past.Phase))
+			for _, turn := range past.Discussion {
+				lines = append(lines, turnLines(turn, width)...)
+			}
+			lines = append(lines, "")
+		}
 		lines = append(lines, "Task "+full.ID+" · base "+shortHash(full.BaseCommit))
 		if full.CandidateCommit != "" {
 			lines = append(lines, "candidate  "+shortHash(full.CandidateCommit))
@@ -994,7 +992,9 @@ func (m Model) helpView(width int) string {
 		" tab               switch focus or select the next ready subtask in detail",
 		" enter             submit a prompt, or open a task",
 		" m                 request merge",
-		" r                 retry a task that needs input",
+		" Enter             reply to the selected question in task details",
+		" a                 accept the proposed next step",
+		" r                 retry the selected task from the list",
 		" q                 quit the TUI; the worker keeps running",
 		"",
 		" Work runs the command in .vibeq/config.json. Acceptance checks are",
@@ -1026,21 +1026,37 @@ func (m Model) footer() string {
 			if strings.HasPrefix(m.revisionID, "follow:") {
 				return "Enter submit follow-up · Esc cancel"
 			}
+			if strings.HasPrefix(m.revisionID, "chat:") {
+				return "Enter send message · Esc cancel"
+			}
 			return "Enter send revision · Esc cancel"
 		}
-		if m.planRequest() != "" {
-			if len(m.pendingPlans()) > 1 {
-				return "a approve plan · e discuss · Tab next proposal · o output · Esc list"
+		if in, ok := m.question(); ok {
+			hint := "Enter reply"
+			last := in.LastTurn()
+			if last.Role == "user" {
+				hint = "Waiting for your assistant"
 			}
-			return "a approve plan · e discuss changes · o output · l details · ↑↓ scroll · esc list"
-		}
-		if task := m.selected(); task != nil && task.NeedsInput {
-			for _, in := range inputsFor(m.snap, task.ID) {
-				if in.IsCheckoutBlock() {
-					return "Waiting for a clean checkout · automatic retry · o output · esc list"
+			if in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
+				if last.Role == "" || last.Role == "notice" || last.Proposal != "" {
+					if last.Action == "revise_plan" {
+						hint += " · a request new plan"
+					} else {
+						hint += " · a approve plan"
+					}
 				}
+				if last.Role != "user" {
+					hint += " · e revise"
+				}
+			} else if last.Role == "assistant" && last.Proposal != "" {
+				hint += " · a agree"
+			} else if last.Role == "notice" {
+				hint += " · r retry"
 			}
-			return "r retry after fixing blocker · o output · ↑↓ scroll · esc list"
+			if len(m.openQuestions()) > 1 {
+				hint += " · Tab next question"
+			}
+			return hint + " · l details · Esc list"
 		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
 			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
