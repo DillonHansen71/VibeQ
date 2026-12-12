@@ -38,81 +38,6 @@ var (
 	errIdle          = errors.New("idle")
 )
 
-// Submit queues a prompt in the selected mode.
-func Submit(repo, branch, prompt, check, mode string) (string, error) {
-	mode, err := config.ParseMode(mode)
-	if err != nil {
-		return "", err
-	}
-	top, err := gitx.Top(repo)
-	if err != nil {
-		return "", err
-	}
-	if err := config.Ensure(top); err != nil {
-		return "", err
-	}
-	cfg, err := config.Load(top)
-	if err != nil {
-		return "", err
-	}
-	prompt = strings.TrimSpace(prompt)
-	if prompt == "" {
-		return "", fmt.Errorf("prompt is empty")
-	}
-	if branch == "" {
-		branch, err = gitx.CurrentBranch(top)
-		if err != nil {
-			branches, berr := gitx.Branches(top)
-			if berr != nil || len(branches) == 0 {
-				return "", fmt.Errorf("could not choose a target branch")
-			}
-			branch = branches[0]
-		}
-	}
-	if err := gitx.BranchExists(top, branch); err != nil {
-		return "", err
-	}
-	base, err := gitx.RevParse(top, "refs/heads/"+branch)
-	if err != nil {
-		return "", err
-	}
-	check = strings.TrimSpace(check)
-	if err := cfg.ApplyTeam(); err != nil {
-		return "", err
-	}
-	if len(cfg.Commands.Work) == 0 {
-		return "", fmt.Errorf("config commands.work is required")
-	}
-	if mode != config.VibeMax && (len(cfg.Commands.Review) == 0 || (len(cfg.Commands.Acceptance) == 0 && check == "")) {
-		return "", fmt.Errorf("config commands.work, commands.review, and commands.acceptance are required")
-	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return "", err
-	}
-	st, err := store.Open(top)
-	if err != nil {
-		return "", err
-	}
-	defer st.Close()
-	id := store.NewID()
-	err = st.InsertParent(store.Parent{
-		ID:             id,
-		Prompt:         prompt,
-		Mode:           mode,
-		TargetBranch:   branch,
-		Status:         "queued",
-		Profile:        cfg.Profile.Name,
-		BaseCommit:     base,
-		ConfigSnapshot: string(raw),
-		SubmittedCheck: &check,
-	})
-	if err != nil {
-		return "", err
-	}
-	return id, nil
-}
-
 // Run executes queued work and requested merges until ctx is cancelled or stopWhenIdle requests a handoff.
 func Run(ctx context.Context, repo string, stopWhenIdle func() bool) error {
 	return loop(ctx, repo, true, stopWhenIdle)
@@ -219,8 +144,10 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		return err
 	}
 	if task.Status == "queued" {
-		if err := st.SetStatus(task.ID, "running"); err != nil {
+		if started, err := st.StartWork(task); err != nil {
 			return err
+		} else if !started {
+			return errIdle
 		}
 		task.Status = "running"
 	}
@@ -229,6 +156,37 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		return err
 	}
 	if !task.Routed {
+		if task.Hosted() {
+			base, err := gitx.FetchReviewBase(ctx, repo, task.Project, task.TargetBranch, task.ID)
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return block(st, task.ID, "github", "github", "Could not read the GitHub target", err.Error())
+			}
+			if err := st.SetReviewBase(task.ID, base); err != nil {
+				return err
+			}
+			task.BaseCommit = base
+		}
+		if required, err := st.HasPrerequisites(task.ID); err != nil {
+			return err
+		} else if required {
+			if !task.Hosted() {
+				task.BaseCommit, err = gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+				if err != nil {
+					return err
+				}
+			}
+			if err := checkTaskDependencies(st, repo, task.ID, task.BaseCommit); err != nil {
+				return block(st, task.ID, "work", "work", "The project no longer includes an earlier request", err.Error())
+			}
+			if !task.Hosted() {
+				if err := st.SetPrerequisiteBase(task.ID, task.BaseCommit); err != nil {
+					return err
+				}
+			}
+		}
 		routingTask := task
 		routingTask.Prompt += guidance
 		if err := routeTask(ctx, st, repo, routingTask, cfg); err != nil {
@@ -307,9 +265,23 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		}
 		task.CandidateCommit = updated.CandidateCommit
 	}
+	var publication store.Publication
+	if task.Hosted() {
+		publication, err = preparePublication(st, repo, task, task.ID, task.BaseCommit, task.CandidateCommit)
+		if err != nil {
+			return err
+		}
+		task.CandidateCommit = publication.Candidate
+		if publication.Revision != "" {
+			task.Prompt += "\nRequested revision:\n" + publication.Revision
+		}
+	}
 	if task.Mode == config.VibeMax {
 		if err := st.SkipPhases(task.ID, "", task.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
+		}
+		if task.Hosted() {
+			return offerPublication(st, repo, publication)
 		}
 		return st.ReadyToMerge(task.ID, "", true)
 	}
@@ -330,6 +302,9 @@ func advancePipeline(ctx context.Context, st *store.Store, repo string, task sto
 		if err := runAcceptance(ctx, st, repo, task, cfg, paths.Worktree(repo, "work-"+task.ID), task.CandidateCommit, "acceptance"); err != nil {
 			return err
 		}
+	}
+	if task.Hosted() {
+		return offerPublication(st, repo, publication)
 	}
 	return st.ReadyToMerge(task.ID, "", cfg.AutoMerge)
 }
@@ -404,13 +379,13 @@ func runWork(ctx context.Context, st *store.Store, repo string, task store.Paren
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(envFor(task, head), task.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, "Work"), cfg.Team.Worker(task.Profile, false), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(envFor(task, head), task.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, "Work"), cfg.Team.Worker(task.Profile, false), "work")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", "", trim(out+"\n"+err.Error()), "", tokens)
-		return retryOrBlock(st, task.ID, "work", "work", "work command failed", trim(out+"\n"+err.Error()))
+		return retryOrBlock(st, task.ID, "work", "work", assistantProblem(err, "work command failed"), trim(out+"\n"+err.Error()))
 	}
 	dirty, err = gitx.Dirty(wt)
 	if err != nil {
@@ -458,21 +433,21 @@ func runReview(ctx context.Context, st *store.Store, repo string, task store.Par
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(envFor(task, task.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, "Review"), cfg.Team.For("review"), true)
+	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(envFor(task, task.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, "Review"), cfg.Team.For("review"), "review")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, trim(out+"\n"+err.Error()), hash, tokens)
+		if summary := assistantProblem(err, ""); summary != "" {
+			return block(st, task.ID, "model_review", "model_review", summary, trim(out))
+		}
 		return validationFailed(st, task, "", "model_review", "model review failed", trim(out+"\n"+err.Error()))
 	}
-	dirty, err := gitx.Dirty(wt)
-	if err != nil {
-		return err
-	}
-	if dirty {
-		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, "model review changed the worktree\n"+trim(out), hash, tokens)
-		return validationFailed(st, task, "", "model_review", "model review changed the worktree", trim(out))
+	if err := gitx.VerifyCheckout(wt, task.CandidateCommit, false); err != nil {
+		evidence := trim(err.Error() + "\n" + out)
+		_ = st.FinishPhase(phaseID, "failed", task.CandidateCommit, evidence, hash, tokens)
+		return validationFailed(st, task, "", "model_review", "model review changed the worktree", evidence)
 	}
 	return st.FinishPhase(phaseID, "passed", task.CandidateCommit, "reviewed "+task.CandidateCommit+"\n"+trim(out), hash, tokens)
 }
@@ -510,6 +485,9 @@ func runAcceptance(ctx context.Context, st *store.Store, repo string, task store
 	out, tokens, err := execCmd(ctx, worktree, cfg.Commands.Acceptance, phaseEnv(envFor(task, commit), cfg, "validation"), tasklog.Open(repo, task.ID, phase))
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err == nil {
+		err = gitx.VerifyCheckout(worktree, commit, true)
 	}
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
@@ -563,6 +541,8 @@ func block(st *store.Store, parentID, phase, transition, summary, evidence strin
 }
 
 func execCmd(ctx context.Context, dir string, argv []string, env []string, stream *tasklog.Writer) (string, *int, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+	defer cancel()
 	return runCommand(ctx, dir, argv, env, stream, nil)
 }
 
@@ -571,9 +551,7 @@ func runCommand(ctx context.Context, dir string, argv, env []string, stream *tas
 	if len(argv) == 0 {
 		return "", nil, fmt.Errorf("empty command")
 	}
-	cctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
-	cmd := harnessCommand(cctx, argv[0], argv[1:]...)
+	cmd := harnessCommand(ctx, argv[0], argv[1:]...)
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), env...)
 	var capture bytes.Buffer

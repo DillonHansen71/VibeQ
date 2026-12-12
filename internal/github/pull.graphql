@@ -1,0 +1,40 @@
+query VibeQReview($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number title url state isDraft isCrossRepository headRefName headRefOid
+      baseRefName baseRefOid mergeable mergeStateStatus reviewDecision updatedAt
+      mergeCommit { oid }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            statusCheckRollup {
+              state
+              contexts(first: 40) {
+                totalCount
+                nodes {
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+      latestReviews(last: 10) {
+        nodes { author { login } body state createdAt url }
+      }
+      comments(last: 8) {
+        nodes { author { login } body createdAt url }
+      }
+      reviewThreads(last: 20) {
+        nodes {
+          isResolved isOutdated path
+          comments(last: 2) {
+            nodes { author { login } body createdAt url }
+          }
+        }
+      }
+    }
+  }
+}

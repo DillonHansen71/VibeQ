@@ -18,13 +18,34 @@ var commands = []suggestion{
 	{"/mode", "Choose a submission mode"},
 	{"/motion", "Turn activity animation on or off"},
 	{"/branch", "Choose a target branch"},
+	{"/assign", "Choose who handles the next request"},
+	{"/after", "Start the next request after other changes merge"},
+	{"/deliver", "Choose local delivery or GitHub pull requests"},
+	{"/board", "View all tasks by stage"},
+	{"/batch", "Paste a list and review separate requests"},
+	{"/batches", "Track groups of requests and start saved cards"},
+	{"/bots", "Connect Grok Bot or a local assistant"},
+	{"/list", "Group tasks by branch"},
+	{"/filter", "Find cards by state, person, assistant, branch or batch"},
+	{"/manage", "Pause, sort, assign or cancel requests before they start"},
+	{"/priority", "Set when the next request should start"},
+	{"/inbox", "Needs me · Review questions and merges"},
+	{"/queue", "See merge order, pull requests and waiting steps"},
+	{"/overlaps", "Compare pending edits to the same files"},
+	{"/help", "Search for an action or keyboard shortcut"},
+	{"/history", "Find tasks and past decisions"},
+	{"/discussion", "Find a discussion or open a timeline number"},
+	{"/recap", "Since I left · Catch up on changes"},
+	{"/notify", "Choose desktop alerts for decisions and completions"},
 	{"/parallel", "Set how many tasks work at once"},
+	{"/limits", "See active assistants and limit calls or time"},
 	{"/merge", "Choose merge approval for new tasks"},
+	{"/conflicts", "Choose what happens when two local changes overlap"},
 	{"/setup", "Choose assistants for this project"},
 	{"/prompts", "Edit instructions for each phase"},
+	{"/prs", "Find linked pull requests"},
 	{"/tokens", "See project tokens by model"},
 	{"/check", "Set or clear the next acceptance check"},
-	{"/help", "Show keyboard shortcuts"},
 	{"/quit", "Close help"},
 }
 
@@ -56,6 +77,27 @@ func (m Model) slashMenu() *slashMenu {
 		menu.command = command
 		query = strings.TrimSpace(arg)
 		switch command {
+		case "/deliver":
+			menu.current = m.delivery
+			if menu.current == "" {
+				menu.current = "local"
+			}
+			options = []suggestion{
+				{"local", "Use this project's usual local merge settings"},
+				{"review", "Finish when the GitHub pull requests open"},
+				{"github", "Wait for verified GitHub merges"},
+			}
+		case "/priority":
+			menu.current = m.priority
+			if menu.current == "" {
+				menu.current = "normal"
+			}
+			options = priorities
+		case "/assign":
+			options, menu.current = m.assignments, m.assign
+			if menu.current == "" {
+				menu.current = "project"
+			}
 		case "/mode":
 			options, menu.current = modes, config.ModeLabel(m.mode)
 			query = strings.ToLower(query)
@@ -78,6 +120,15 @@ func (m Model) slashMenu() *slashMenu {
 				}
 				options = append(options, suggestion{strconv.Itoa(n), label})
 			}
+		case "/conflicts":
+			menu.current = "ask"
+			if m.queue.ConflictPolicy == "propose" {
+				menu.current = "propose"
+			}
+			if m.queue.ConflictPolicy == "rework" {
+				menu.current = ""
+			}
+			options = []suggestion{{"ask", "Ask me how to handle the conflict"}, {"propose", "Propose a fix and wait for my approval"}}
 		case "/merge":
 			menu.current = "manual"
 			if m.queue.AutoMerge {
@@ -143,7 +194,10 @@ func (m *Model) handleSuggestion(menu *slashMenu, key tea.KeyMsg) bool {
 		m.slashChoice = ""
 		if menu.command == "" {
 			switch value {
-			case "/mode", "/branch", "/prompts", "/parallel", "/merge":
+			case "/assign":
+				m.loadAssignments()
+				value += " "
+			case "/mode", "/priority", "/branch", "/prompts", "/parallel", "/merge", "/deliver", "/conflicts":
 				value += " "
 			case "/check":
 				// Enter on the complete command retains its clear-override action.
@@ -188,4 +242,38 @@ func (menu slashMenu) lines(width, limit int) []string {
 		lines = append(lines, line)
 	}
 	return lines
+}
+
+// Read the roles when opening the picker, not on every frame. The user's
+// normal project routing stays in effect unless they make a one-time choice.
+func (m *Model) loadAssignments() {
+	cfg, err := config.Load(m.repo)
+	if err != nil || cfg.ApplyTeam() != nil {
+		cfg = config.Config{}
+	}
+	m.assignments = roleChoices(cfg)
+}
+
+func roleChoices(cfg config.Config) []suggestion {
+	roles := []suggestion{
+		{"project", "Use this project's usual routing"},
+		{"auto", "Let VibeQ assign and split the work"},
+	}
+	for _, p := range append([]config.Profile{cfg.Profile}, cfg.Profiles...) {
+		if p.Name == "" || p.Name == "auto" || p.Name == "project" {
+			continue
+		}
+		desc := p.Description
+		if desc == "" && p.Name == "frontend" {
+			desc = "Design and frontend"
+		}
+		if desc == "" && p.Name == cfg.Profile.Name {
+			desc = "General work"
+		}
+		if p.Harness != "" && p.Harness != "command" {
+			desc = strings.TrimSpace(desc + " · " + assistantName(p.Harness))
+		}
+		roles = append(roles, suggestion{p.Name, oneLine(outputText(desc))})
+	}
+	return roles
 }

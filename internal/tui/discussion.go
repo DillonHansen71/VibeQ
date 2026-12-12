@@ -9,6 +9,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
 
+	"vibeq/internal/config"
 	"vibeq/internal/store"
 )
 
@@ -19,7 +20,7 @@ func (m Model) openQuestions() []store.InputRequest {
 	}
 	var open []store.InputRequest
 	for _, in := range inputsFor(m.snap, task.ID) {
-		if in.Status == "open" {
+		if in.Status == "open" && (!m.inbox.open || m.inbox.selected().RequestID == in.ID) {
 			open = append(open, in)
 		}
 	}
@@ -30,6 +31,11 @@ func (m Model) question() (store.InputRequest, bool) {
 	questions := m.openQuestions()
 	for _, in := range questions {
 		if in.ID == m.planChoice {
+			return in, true
+		}
+	}
+	for _, in := range questions {
+		if in.AwaitingReply() {
 			return in, true
 		}
 	}
@@ -49,6 +55,9 @@ func (m *Model) composeReply(in store.InputRequest) tea.Cmd {
 	m.revision = textinput.New()
 	m.revision.Prompt = "You> "
 	m.revision.Placeholder = "Ask a question or say what you prefer"
+	if in.BlockedTransition == "conflict_fix" {
+		m.revision.Placeholder = "Describe how the assistant should revise this fix"
+	}
 	m.revision.CharLimit = 4000
 	m.revision.Width = max(1, m.width-8)
 	return m.revision.Focus()
@@ -83,30 +92,34 @@ func (m *Model) saveDiscussion(in store.InputRequest, message string) {
 	} else {
 		m.flash = "Message sent"
 	}
-	m.reload()
-}
-
-func plainQuestion(in store.InputRequest) string {
-	switch {
-	case in.Phase == "plan":
-		return "Does this plan cover what you want? You can approve it or suggest a change."
-	case in.BlockedTransition == "rework_plan":
-		return "A check found a problem. Does this repair sound right, or would you like to change it?"
-	case in.IsCheckoutBlock():
-		return "Your project has local changes or a Git operation in progress. VibeQ will check again automatically. Would you like help deciding what to do?"
-	case in.Summary == "merge conflict":
-		return "Two changes affect the same part of the project. Which result would you like to keep?"
-	case in.Phase == "merge":
-		return "Your change is ready, but delivery paused. Would you like help deciding how to finish it?"
-	case in.Phase == "planning" || in.BlockedTransition == "repair_error":
-		return "Your assistant couldn’t finish the plan. What should it take into account when it tries again?"
-	default:
-		return "Work paused before this step finished. What would you like the assistant to try next?"
+	if in.BlockedTransition == "conflict_fix" {
+		m.flash = "Preparing another fix for your review"
+		if message == "" {
+			m.flash = "Fix approved. Checking the target before merging."
+			work := in.ParentID
+			if in.SubtaskID != "" {
+				work = in.SubtaskID
+			}
+			m.rememberNotice(work, "merge")
+		}
 	}
+	m.reload()
 }
 
 func (m Model) questionLines(in store.InputRequest, width int) []string {
 	label := "Your input is needed"
+	if in.Conflict != nil {
+		label = "Two changes overlap"
+		if in.Conflict.Resolution != "" {
+			label = "Proposed conflict fix"
+			if in.FixNotice != "" {
+				label = "Previous conflict fix"
+			}
+		}
+	}
+	if in.LastTurn().Role == "user" {
+		label = "Waiting for your assistant"
+	}
 	if t := m.selected(); t != nil {
 		for _, sub := range t.Subtasks {
 			if sub.ID == in.SubtaskID {
@@ -128,13 +141,38 @@ func (m Model) questionLines(in store.InputRequest, width int) []string {
 		lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(outputText(text)), "\n")...)
 	}
 	last := in.LastTurn()
-	if last.Role == "assistant" {
-		add(last.Message)
+	if c := in.Conflict; c != nil && in.BlockedTransition == "conflict_fix" {
+		add(in.Question())
+		if c.Resolution != "" {
+			add(last.Proposal)
+			if t := m.selected(); t != nil && t.Mode != config.VibeMax && in.FixNotice == "" {
+				checked := 0
+				for _, part := range c.Previous {
+					if part.Checked {
+						checked++
+					}
+				}
+				note := "Review and request checks passed"
+				if checked == 1 {
+					note += " · Earlier check passed"
+				} else if checked > 1 {
+					note += fmt.Sprintf(" · %d earlier checks passed", checked)
+				}
+				add(note)
+			}
+			if in.FixNotice == "" {
+				add("Proposed version · " + shortHash(c.Resolution))
+			} else {
+				add("Press x for an updated fix or Enter to describe changes.")
+			}
+		}
+	} else if last.Role == "assistant" {
+		add(in.Question())
 		if last.Proposal != "" {
 			add("Proposed next step · " + last.Proposal)
 		}
 	} else {
-		add(plainQuestion(in))
+		add(in.PlainQuestion())
 		if task := m.selected(); in.Phase == "plan" && task != nil {
 			if i := strings.LastIndex(task.Prompt, "\nPlan revision: "); i >= 0 {
 				add("Requested change · " + task.Prompt[i+len("\nPlan revision: "):])
@@ -157,6 +195,27 @@ func (m Model) questionLines(in store.InputRequest, width int) []string {
 			add("Your assistant is preparing the question…")
 		}
 	}
+	if c := in.Conflict; c != nil {
+		if c.Warning != "" {
+			add(c.Warning)
+		}
+		files := strings.Join(c.Paths[:min(4, len(c.Paths))], ", ")
+		if len(c.Paths) > 4 {
+			files += fmt.Sprintf(" and %d more", len(c.Paths)-4)
+		}
+		add("Overlap · " + files)
+	}
+	if task := m.selected(); in.Phase == "plan" && task != nil && len(task.Subtasks) > 0 {
+		lines = append(lines, "", titleStyle.Render("Who will do the work"))
+		for _, part := range task.Assignments() {
+			by := part.Key + " · " + part.Assignee
+			if len(part.DependsOn) > 0 {
+				by += " · after " + strings.Join(part.DependsOn, ", ")
+			}
+			add(by)
+			add(part.Deliverable)
+		}
+	}
 	if len(in.Discussion) > 1 {
 		lines = append(lines, "", mutedStyle.Render("Earlier messages"))
 		for _, turn := range in.Discussion[:len(in.Discussion)-1] {
@@ -166,10 +225,27 @@ func (m Model) questionLines(in store.InputRequest, width int) []string {
 	return lines
 }
 
+func (m *Model) askForFix(in store.InputRequest) {
+	st, err := store.Open(m.repo)
+	if err == nil {
+		err = st.RequestFix(in, "")
+		st.Close()
+	}
+	m.reload()
+	if err != nil {
+		m.flash = err.Error()
+		return
+	}
+	m.flash = "Preparing a fix for your review"
+}
+
 func turnLines(turn store.Turn, width int) []string {
 	who := "Assistant"
 	if turn.Role == "user" {
 		who = "You"
+		if turn.Actor != "" {
+			who = "Bot · " + turn.Actor
+		}
 	} else if turn.Role != "assistant" {
 		who = "VibeQ"
 	}

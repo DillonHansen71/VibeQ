@@ -8,14 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
-	"os"
 	"strings"
 	"time"
-
-	"vibeq/internal/paths"
-
-	_ "modernc.org/sqlite"
 )
 
 const TimeLayout = "2006-01-02T15:04:05.000000000Z"
@@ -23,13 +17,20 @@ const TimeLayout = "2006-01-02T15:04:05.000000000Z"
 var ErrQueueBusy = errors.New("branch queue is busy")
 
 type Store struct {
-	db *sql.DB
+	db    *sql.DB
+	actor string
 }
 
 type Parent struct {
+	Priority        string  `json:"priority"`
+	BotScope        string  `json:"-"` // Set only during an authenticated connector submission.
 	Plan            string  `json:"-"` // Approved instructions loaded by the worker.
 	ID              string  `json:"id"`
 	Prompt          string  `json:"prompt"`
+	Requester       string  `json:"requester,omitempty"`
+	FollowUp        string  `json:"follow_up_to,omitempty"`
+	Delivery        string  `json:"delivery,omitempty"`
+	Project         string  `json:"github_project,omitempty"`
 	Mode            string  `json:"mode"`
 	TargetBranch    string  `json:"target_branch"`
 	Status          string  `json:"status"`
@@ -89,6 +90,7 @@ type Criterion struct {
 }
 
 type PhaseAttempt struct {
+	SubtaskID    string `json:"-"`
 	ID           string `json:"id"`
 	ParentID     string `json:"parent_id"`
 	Phase        string `json:"phase"`
@@ -102,18 +104,22 @@ type PhaseAttempt struct {
 }
 
 type InputRequest struct {
-	Discussion        []Turn `json:"discussion,omitempty"`
-	SubtaskID         string `json:"subtask_id,omitempty"`
-	ID                string `json:"id"`
-	ParentID          string `json:"parent_id"`
-	Phase             string `json:"phase"`
-	BlockedTransition string `json:"blocked_transition"`
-	Summary           string `json:"summary"`
-	Evidence          string `json:"evidence,omitempty"`
-	Status            string `json:"status"`
-	Response          string `json:"response,omitempty"`
-	CreatedAt         string `json:"created_at"`
-	ResolvedAt        string `json:"resolved_at,omitempty"`
+	// FixNotice is a live check of the target branch. It is not part
+	// of the saved conversation or the ID of the displayed proposal.
+	FixNotice         string        `json:"-"`
+	Conflict          *ConflictInfo `json:"conflict,omitempty"`
+	Discussion        []Turn        `json:"discussion,omitempty"`
+	SubtaskID         string        `json:"subtask_id,omitempty"`
+	ID                string        `json:"id"`
+	ParentID          string        `json:"parent_id"`
+	Phase             string        `json:"phase"`
+	BlockedTransition string        `json:"blocked_transition"`
+	Summary           string        `json:"summary"`
+	Evidence          string        `json:"evidence,omitempty"`
+	Status            string        `json:"status"`
+	Response          string        `json:"response,omitempty"`
+	CreatedAt         string        `json:"created_at"`
+	ResolvedAt        string        `json:"resolved_at,omitempty"`
 }
 
 type MergeAttempt struct {
@@ -129,6 +135,14 @@ type MergeAttempt struct {
 }
 
 type Task struct {
+	Call                *AssistantCall `json:"assistant_call,omitempty"`
+	Batch               *BatchPosition `json:"batch,omitempty"`
+	Related             []TaskLink     `json:"related,omitempty"`
+	Prerequisites       []Prerequisite `json:"prerequisites,omitempty"`
+	Revising            bool           `json:"revising,omitempty"`
+	WaitingForAssistant bool           `json:"-"`
+	Reviews             []ReviewLink   `json:"reviews,omitempty"`
+	Publications        []Publication  `json:"publications,omitempty"`
 	Parent
 	ModelTokens  map[string]int64 `json:"model_tokens,omitempty"`
 	Phases       []PhaseAttempt   `json:"phases"`
@@ -168,60 +182,60 @@ type Snapshot struct {
 	PRs    []PullRequest  `json:"prs,omitempty"`
 }
 
-func Open(repo string) (*Store, error) {
-	if err := os.MkdirAll(paths.Dir(repo), 0o755); err != nil {
-		return nil, err
-	}
-	q := url.Values{}
-	q.Set("_pragma", "busy_timeout(5000)")
-	q.Add("_pragma", "foreign_keys(1)")
-	q.Add("_pragma", "journal_mode(WAL)")
-	q.Set("_txlock", "immediate")
-	dsn := "file:" + paths.DB(repo) + "?" + q.Encode()
-	db, err := sql.Open("sqlite", dsn)
-	if err != nil {
-		return nil, err
-	}
-	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
-	if err := s.migrate(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return s, nil
-}
-
-func (s *Store) Close() error { return s.db.Close() }
-
-func (s *Store) migrate() error {
-	pragmas := []string{
-		`PRAGMA foreign_keys = ON`,
-		`PRAGMA busy_timeout = 5000`,
-		`PRAGMA journal_mode = WAL`,
-	}
-	for _, stmt := range pragmas {
-		if _, err := s.db.Exec(stmt); err != nil {
-			return err
-		}
-	}
-	for _, stmt := range strings.Split(schema, ";") {
-		stmt = strings.TrimSpace(stmt)
-		if stmt == "" {
-			continue
-		}
-		if _, err := s.db.Exec(stmt); err != nil {
-			return fmt.Errorf("migrate: %w", err)
-		}
-	}
-	for _, stmt := range alters {
-		if _, err := s.db.Exec(stmt); err != nil && !strings.Contains(err.Error(), "duplicate column") {
-			return fmt.Errorf("migrate: %w", err)
-		}
-	}
-	return nil
-}
-
 func (s *Store) InsertParent(p Parent) error {
+	_, err := s.SubmitParent(p, "", "")
+	return err
+}
+
+// RequestID returns the original task even if its prompt has since been
+// revised or its branch has been deleted. The original request is immutable.
+func (s *Store) RequestID(requester, key, hash string) (string, error) {
+	var id, existing string
+	err := s.db.QueryRow(`SELECT id, request_hash FROM parents WHERE requester=? AND request_key=?`, requester, key).Scan(&id, &existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if existing != hash {
+		return "", fmt.Errorf("request ID already used for a different submission by %s", requester)
+	}
+	return id, nil
+}
+
+// SubmitParent atomically claims a sender's request key. NULL keys let
+// ordinary submissions repeat the same prompt intentionally.
+func (s *Store) SubmitParent(p Parent, key, hash string, after ...string) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	inserted, err := insertParent(tx, p, key, hash)
+	if err != nil {
+		return "", err
+	}
+	if !inserted {
+		if err := tx.Rollback(); err != nil {
+			return "", err
+		}
+		return s.RequestID(p.Requester, key, hash)
+	}
+	if err := linkTasks(tx, p.ID, after); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return p.ID, nil
+}
+
+func insertParent(tx *sql.Tx, p Parent, key, hash string) (bool, error) {
+	priority, err := Priority(p.Priority)
+	if err != nil {
+		return false, err
+	}
 	now := Now()
 	if p.CreatedAt == "" {
 		p.CreatedAt = now
@@ -229,17 +243,30 @@ func (s *Store) InsertParent(p Parent) error {
 	if p.UpdatedAt == "" {
 		p.UpdatedAt = now
 	}
-	_, err := s.db.Exec(`
+	res, err := tx.Exec(`
 		INSERT INTO parents (
 			id, prompt, mode, target_branch, status, profile, base_commit,
 			candidate_commit, landing_commit, needs_input, merge_requested,
-			config_snapshot, created_at, updated_at, submitted_check
-		) VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, COALESCE(?, ''))`,
+			config_snapshot, created_at, updated_at, submitted_check, requester, request_key, request_hash, delivery, github_project,follow_up_to,priority
+		) VALUES (?, ?, ?, ?, ?, ?, ?, NULLIF(?, ''), NULLIF(?, ''), ?, ?, ?, ?, ?, COALESCE(?, ''), ?, NULLIF(?, ''), ?, ?, ?, NULLIF(?, ''),?)
+		ON CONFLICT(requester,request_key) DO NOTHING`,
 		p.ID, p.Prompt, p.Mode, p.TargetBranch, p.Status, p.Profile, p.BaseCommit,
 		p.CandidateCommit, p.LandingCommit, boolInt(p.NeedsInput), boolInt(p.MergeRequested),
-		p.ConfigSnapshot, p.CreatedAt, p.UpdatedAt, p.SubmittedCheck,
+		p.ConfigSnapshot, p.CreatedAt, p.UpdatedAt, p.SubmittedCheck, p.Requester, key, hash, p.Delivery, p.Project, p.FollowUp, priority,
 	)
-	return err
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil || n != 1 {
+		return false, err
+	}
+	if p.BotScope != "" {
+		if _, err := tx.Exec("INSERT INTO task_delegations(parent_id,scope) VALUES(?,?)", p.ID, p.BotScope); err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func (s *Store) GetParent(id string) (Parent, error) {
@@ -266,11 +293,12 @@ func (s *Store) ListParents() ([]Parent, error) {
 
 func (s *Store) NextActionable(busy []string) (Parent, bool, error) {
 	row := s.db.QueryRow(`SELECT `+parentCols+` FROM parents p
-		WHERE p.id NOT IN (SELECT value FROM json_each(?)) AND p.status IN ('queued', 'running') AND NOT EXISTS (SELECT 1 FROM input_requests i WHERE i.parent_id = p.id AND i.subtask_id IS NULL AND i.status = 'open') AND (
+		WHERE p.id NOT IN (SELECT value FROM json_each(?)) AND p.status IN ('queued', 'running') AND `+prerequisitesReady+`
+		AND NOT EXISTS (SELECT 1 FROM input_requests i WHERE i.parent_id = p.id AND i.subtask_id IS NULL AND i.status = 'open') AND (
 			(p.needs_input = 0 AND NOT EXISTS (SELECT 1 FROM subtasks WHERE parent_id = p.id))
 			OR EXISTS (SELECT 1 FROM subtasks s WHERE s.parent_id = p.id AND `+runnableSubtask+`)
 		)
-		ORDER BY created_at, id LIMIT 1`, busyParents(busy))
+		ORDER BY CASE priority WHEN 'high' THEN 0 WHEN 'low' THEN 2 ELSE 1 END, created_at, id LIMIT 1`, busyParents(busy))
 	p, err := scanParent(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Parent{}, false, nil
@@ -299,24 +327,18 @@ func (s *Store) RearmMerge(id string) error {
 }
 
 func (s *Store) RequestMerge(id string) error {
-	res, err := s.db.Exec(`UPDATE parents SET merge_requested = 1, updated_at = ?
-		WHERE id = ? AND status = 'merge_pending' AND needs_input = 0`, Now(), id)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if n > 0 {
-		return nil
-	}
 	p, err := s.GetParent(id)
 	if err == nil {
 		if p.NeedsInput {
 			return fmt.Errorf("task %s needs input; retry it", id)
 		}
-		return fmt.Errorf("task %s is %s", id, p.Status)
+		if p.Status != "merge_pending" {
+			return fmt.Errorf("task %s is %s", id, p.Status)
+		}
+		if p.MergeRequested {
+			return nil
+		}
+		return s.ApproveMerge(Decision{Kind: "merge", ParentID: p.ID, Candidate: p.CandidateCommit, WaitingFrom: p.UpdatedAt})
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return err
@@ -341,7 +363,7 @@ func (s *Store) ResolveRetry(id string) error {
 		return tx.Commit()
 	}
 	var awaitingPlan bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition='rework_plan') AND status IN ('planning','approved','open'))`, id, id).Scan(&awaitingPlan); err != nil {
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests WHERE (parent_id=? OR subtask_id=?) AND (phase='plan' OR blocked_transition IN ('rework_plan','conflict_fix','local_revision')) AND status IN ('planning','approved','open'))`, id, id).Scan(&awaitingPlan); err != nil {
 		return err
 	}
 	if awaitingPlan {
@@ -551,9 +573,7 @@ func (s *Store) HasPassingEvidence(parentID, phase, commit, hash string) (bool, 
 }
 
 func (s *Store) Phases(parentID string) ([]PhaseAttempt, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, phase, status, IFNULL(criteria_hash, ''), IFNULL(commit_id, ''),
-		IFNULL(evidence, ''), tokens, started_at, IFNULL(finished_at, '')
-		FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL ORDER BY started_at`, parentID)
+	rows, err := s.db.Query(`SELECT `+phaseCols+` FROM phase_attempts WHERE parent_id = ? AND subtask_id IS NULL ORDER BY started_at`, parentID)
 	if err != nil {
 		return nil, err
 	}
@@ -604,11 +624,17 @@ func (s *Store) OpenInput(in InputRequest) error {
 }
 
 func (s *Store) ListOpenInputs() ([]InputRequest, error) {
-	return s.listInputs(false)
+	return s.listInputs(false, "")
 }
 
-func (s *Store) listInputs(includeProcessing bool) ([]InputRequest, error) {
-	rows, err := s.db.Query(`SELECT `+inputCols+` FROM input_requests WHERE status = 'open' OR (? AND status IN ('planning','approved')) ORDER BY created_at`, includeProcessing)
+func (s *Store) listInputs(includeProcessing bool, subset string) ([]InputRequest, error) {
+	query := `SELECT ` + inputCols + ` FROM input_requests WHERE (status='open' OR (? AND status IN ('planning','approved')))`
+	args := []any{includeProcessing}
+	if subset != "" {
+		query += " AND parent_id IN (SELECT value FROM json_each(?))"
+		args = append(args, subset)
+	}
+	rows, err := s.db.Query(query+" ORDER BY created_at", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -667,8 +693,10 @@ func (s *Store) OpenMergeAttempts() ([]MergeAttempt, error) {
 }
 
 func (s *Store) ListMergeAttempts() ([]MergeAttempt, error) {
-	rows, err := s.db.Query(`SELECT ` + mergeCols + `
-		FROM merge_attempts ORDER BY created_at`)
+	return s.mergeAttempts("")
+}
+func (s *Store) mergeAttempts(parent string) ([]MergeAttempt, error) {
+	rows, err := s.db.Query(`SELECT `+mergeCols+` FROM merge_attempts WHERE ?='' OR parent_id=? ORDER BY created_at`, parent, parent)
 	if err != nil {
 		return nil, err
 	}
@@ -778,6 +806,11 @@ func (s *Store) ReleaseOrphanQueues() error {
 }
 
 func (s *Store) InterruptRunningPhases() error {
+	// A restarted worker owns the project lock. Its predecessor cannot
+	// finish or release any leftover calls.
+	if _, err := s.db.Exec("DELETE FROM assistant_calls"); err != nil {
+		return err
+	}
 	_, err := s.db.Exec(`UPDATE phase_attempts SET status = 'interrupted', finished_at = ? WHERE status = 'running'`, Now())
 	return err
 }
@@ -787,57 +820,9 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	snap := Snapshot{}
-	usage, err := s.taskUsage()
+	snap, err := s.snapshotTasks(parents, false)
 	if err != nil {
 		return Snapshot{}, err
-	}
-	for _, p := range parents {
-		phases, err := s.Phases(p.ID)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		criteria, err := s.Criteria(p.ID)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		subs, err := s.ListSubtasks(p.ID)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		deps, err := s.ListDependencies(p.ID)
-		if err != nil {
-			return Snapshot{}, err
-		}
-		task := Task{Parent: p, Phases: phases, Criteria: criteria, Subtasks: subs, Dependencies: deps, ModelTokens: usage[p.ID]}
-		task.includePhaseTokens()
-		snap.Tasks = append(snap.Tasks, task)
-	}
-	snap.Inputs, err = s.listInputs(true)
-	if err != nil {
-		return Snapshot{}, err
-	}
-	// A repair being planned or applied is worker activity. Present an input
-	// badge only for an outstanding human decision, including on routed tasks.
-	open, processing := map[string]bool{}, map[string]bool{}
-	for _, in := range snap.Inputs {
-		owners := processing
-		if in.Status == "open" {
-			owners = open
-		}
-		owners[in.ParentID], owners[in.SubtaskID] = true, true
-	}
-	for i := range snap.Tasks {
-		task := &snap.Tasks[i]
-		if processing[task.ID] && !open[task.ID] {
-			task.Status, task.NeedsInput = "running", false
-		}
-		for j := range task.Subtasks {
-			sub := &task.Subtasks[j]
-			if processing[sub.ID] && !open[sub.ID] {
-				sub.Status, sub.NeedsInput = "running", false
-			}
-		}
 	}
 	snap.Merges, err = s.ListMergeAttempts()
 	if err != nil {
@@ -855,6 +840,89 @@ func (s *Store) Snapshot() (Snapshot, error) {
 	}
 	if snap.Merges == nil {
 		snap.Merges = []MergeAttempt{}
+	}
+	return snap, nil
+}
+
+// TaskSnapshot reads just one task and its pending decisions for local
+// integrations. Do not poll every other task's phase logs while waiting.
+func (s *Store) TaskSnapshot(id string) (Snapshot, error) {
+	p, err := s.GetParent(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Snapshot{}, fmt.Errorf("task %s not found", id)
+	}
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap, err := s.snapshotTasks([]Parent{p}, false)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap.Merges, err = s.mergeAttempts(id)
+	return snap, err
+}
+
+func (s *Store) snapshotTasks(parents []Parent, cardsOnly bool) (Snapshot, error) {
+	var subset string
+	if cardsOnly || len(parents) == 1 {
+		ids := make([]string, len(parents))
+		for i := range parents {
+			ids[i] = parents[i].ID
+		}
+		subset = busyParents(ids)
+	}
+	tasks, err := s.loadTasks(parents, subset, cardsOnly)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	snap := Snapshot{Tasks: tasks}
+	var only string
+	if len(parents) == 1 {
+		only = parents[0].ID
+	}
+	calls, err := s.ActiveCalls(only)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	byTask := make(map[string]*AssistantCall, len(calls))
+	for i := range calls {
+		byTask[calls[i].Task] = &calls[i]
+	}
+	snap.Inputs, err = s.listInputs(true, subset)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	// A repair being planned or applied is worker activity. Present an input
+	// badge only for an outstanding human decision, including on routed tasks.
+	open, processing, actionable := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	revising := map[string]bool{}
+	for _, in := range snap.Inputs {
+		if in.BlockedTransition == "local_revision" && in.Status == "approved" {
+			revising[in.ParentID] = true
+		}
+		owners := processing
+		if in.Status == "open" {
+			owners = open
+			if in.AwaitingReply() {
+				actionable[in.ParentID] = true
+			}
+		}
+		owners[in.ParentID], owners[in.SubtaskID] = true, true
+	}
+	for i := range snap.Tasks {
+		task := &snap.Tasks[i]
+		task.Call = byTask[task.ID]
+		task.Revising = revising[task.ID]
+		task.WaitingForAssistant = open[task.ID] && !actionable[task.ID]
+		if processing[task.ID] && !open[task.ID] {
+			task.Status, task.NeedsInput = "running", false
+		}
+		for j := range task.Subtasks {
+			sub := &task.Subtasks[j]
+			if processing[sub.ID] && !open[sub.ID] {
+				sub.Status, sub.NeedsInput = "running", false
+			}
+		}
 	}
 	return snap, nil
 }
@@ -880,7 +948,7 @@ type scanner interface {
 
 const parentCols = `id, prompt, mode, target_branch, status, profile, base_commit,
 	IFNULL(candidate_commit, ''), IFNULL(landing_commit, ''), needs_input, merge_requested,
-	config_snapshot, created_at, updated_at, routed, submitted_check`
+	config_snapshot, created_at, updated_at, routed, submitted_check, requester, delivery, github_project,IFNULL(follow_up_to,''),priority`
 
 const mergeCols = `id, parent_id, IFNULL(subtask_id, ''), branch, expected_commit, landing_commit, status, created_at, IFNULL(closed_at, '')`
 
@@ -888,7 +956,7 @@ func scanParent(row scanner) (Parent, error) {
 	var p Parent
 	var needs, merge, routed int
 	err := row.Scan(&p.ID, &p.Prompt, &p.Mode, &p.TargetBranch, &p.Status, &p.Profile, &p.BaseCommit,
-		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt, &routed, &p.SubmittedCheck)
+		&p.CandidateCommit, &p.LandingCommit, &needs, &merge, &p.ConfigSnapshot, &p.CreatedAt, &p.UpdatedAt, &routed, &p.SubmittedCheck, &p.Requester, &p.Delivery, &p.Project, &p.FollowUp, &p.Priority)
 	p.NeedsInput = needs != 0
 	p.MergeRequested = merge != 0
 	p.Routed = routed != 0
@@ -898,7 +966,7 @@ func scanParent(row scanner) (Parent, error) {
 func scanPhase(row scanner) (PhaseAttempt, error) {
 	var p PhaseAttempt
 	var tok sql.NullInt64
-	err := row.Scan(&p.ID, &p.ParentID, &p.Phase, &p.Status, &p.CriteriaHash, &p.CommitID, &p.Evidence, &tok, &p.StartedAt, &p.FinishedAt)
+	err := row.Scan(&p.ID, &p.ParentID, &p.SubtaskID, &p.Phase, &p.Status, &p.CriteriaHash, &p.CommitID, &p.Evidence, &tok, &p.StartedAt, &p.FinishedAt)
 	if tok.Valid {
 		n := int(tok.Int64)
 		p.Tokens = &n
@@ -908,10 +976,13 @@ func scanPhase(row scanner) (PhaseAttempt, error) {
 
 func scanInput(row scanner) (InputRequest, error) {
 	var in InputRequest
-	var discussion string
-	err := row.Scan(&in.ID, &in.ParentID, &in.SubtaskID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt, &discussion)
+	var discussion, conflict string
+	err := row.Scan(&in.ID, &in.ParentID, &in.SubtaskID, &in.Phase, &in.BlockedTransition, &in.Summary, &in.Evidence, &in.Status, &in.Response, &in.CreatedAt, &in.ResolvedAt, &discussion, &conflict)
 	if err == nil {
 		err = json.Unmarshal([]byte(discussion), &in.Discussion)
+	}
+	if err == nil && conflict != "" {
+		err = json.Unmarshal([]byte(conflict), &in.Conflict)
 	}
 	return in, err
 }
@@ -944,10 +1015,49 @@ CREATE TABLE IF NOT EXISTS parents (
   merge_requested INTEGER NOT NULL DEFAULT 0,
   config_snapshot TEXT NOT NULL,
   submitted_check TEXT,
+  requester TEXT NOT NULL DEFAULT '',
+  request_key TEXT,
+  request_hash TEXT NOT NULL DEFAULT '',
+  delivery TEXT NOT NULL DEFAULT '',
+  github_project TEXT NOT NULL DEFAULT '',
+  follow_up_to TEXT REFERENCES parents(id),
+  priority TEXT NOT NULL DEFAULT 'normal',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   routed INTEGER NOT NULL DEFAULT 0
 );
+
+CREATE TABLE IF NOT EXISTS assistant_calls (
+  parent_id TEXT PRIMARY KEY REFERENCES parents(id) ON DELETE CASCADE,
+  assistant TEXT NOT NULL,
+  step TEXT NOT NULL,
+  queued_at TEXT NOT NULL,
+  started_at TEXT NOT NULL,
+  minutes INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS task_dependencies (
+  parent_id TEXT NOT NULL REFERENCES parents(id),
+  required_id TEXT NOT NULL REFERENCES parents(id),
+  PRIMARY KEY(parent_id,required_id),
+  CHECK(parent_id<>required_id)
+);
+CREATE INDEX IF NOT EXISTS task_dependents ON task_dependencies(required_id,parent_id);
+
+CREATE TABLE IF NOT EXISTS task_batches (
+  parent_id TEXT PRIMARY KEY REFERENCES parents(id),
+  batch_id TEXT NOT NULL,
+  position INTEGER NOT NULL CHECK(position > 0),
+  size INTEGER NOT NULL CHECK(position <= size),
+  success TEXT NOT NULL DEFAULT '',
+  UNIQUE(batch_id,position)
+);
+
+CREATE TABLE IF NOT EXISTS task_delegations (
+  parent_id TEXT PRIMARY KEY REFERENCES parents(id),
+  scope TEXT NOT NULL CHECK(length(scope)=64)
+);
+CREATE INDEX IF NOT EXISTS delegation_scope ON task_delegations(scope,parent_id);
 
 CREATE TABLE IF NOT EXISTS subtasks (
   id TEXT PRIMARY KEY,
@@ -1011,6 +1121,10 @@ CREATE TABLE IF NOT EXISTS phase_attempts (
   finished_at TEXT
 );
 
+CREATE INDEX IF NOT EXISTS task_phase_order ON phase_attempts(parent_id, subtask_id, started_at);
+CREATE INDEX IF NOT EXISTS task_subtasks ON subtasks(parent_id, created_at);
+CREATE INDEX IF NOT EXISTS task_criteria ON criteria(parent_id,kind);
+
 CREATE TABLE IF NOT EXISTS input_requests (
   id TEXT PRIMARY KEY,
   parent_id TEXT NOT NULL REFERENCES parents(id),
@@ -1056,6 +1170,36 @@ CREATE TABLE IF NOT EXISTS schedules (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS review_links (
+  parent_id TEXT NOT NULL REFERENCES parents(id),
+  url TEXT NOT NULL,
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  github TEXT NOT NULL DEFAULT '',
+  synced_at TEXT NOT NULL DEFAULT '',
+  sync_error TEXT NOT NULL DEFAULT '',
+  managed_id TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (parent_id, url)
+);
+
+CREATE TABLE IF NOT EXISTS publications (
+  work_id TEXT PRIMARY KEY,
+  parent_id TEXT NOT NULL REFERENCES parents(id),
+  title TEXT NOT NULL,
+  base_commit TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  published_commit TEXT NOT NULL DEFAULT '',
+  merge_commit TEXT NOT NULL DEFAULT '',
+  url TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  failure TEXT NOT NULL DEFAULT '',
+  revision TEXT NOT NULL DEFAULT '',
+  updated_at TEXT NOT NULL,
+  next_check TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS publication_tasks ON publications(parent_id, updated_at);
+CREATE INDEX IF NOT EXISTS publication_checks ON publications(state, next_check);
+
 CREATE TABLE IF NOT EXISTS pull_requests (
   id TEXT PRIMARY KEY,
   parent_id TEXT NOT NULL REFERENCES parents(id),
@@ -1069,6 +1213,22 @@ CREATE TABLE IF NOT EXISTS pull_requests (
 `
 
 var alters = []string{
+	`ALTER TABLE task_batches ADD COLUMN success TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE parents ADD COLUMN priority TEXT NOT NULL DEFAULT 'normal'`,
+	`ALTER TABLE parents ADD COLUMN follow_up_to TEXT REFERENCES parents(id)`,
+	`ALTER TABLE input_requests ADD COLUMN conflict TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE publications ADD COLUMN published_base TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE publications ADD COLUMN merge_base TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE publications ADD COLUMN merge_method TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE parents ADD COLUMN delivery TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE parents ADD COLUMN github_project TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE review_links ADD COLUMN managed_id TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE review_links ADD COLUMN github TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE review_links ADD COLUMN synced_at TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE review_links ADD COLUMN sync_error TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE parents ADD COLUMN requester TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE parents ADD COLUMN request_key TEXT`,
+	`ALTER TABLE parents ADD COLUMN request_hash TEXT NOT NULL DEFAULT ''`,
 	`ALTER TABLE input_requests ADD COLUMN discussion TEXT NOT NULL DEFAULT '[]'`,
 	`ALTER TABLE parents ADD COLUMN submitted_check TEXT`,
 	`ALTER TABLE parents ADD COLUMN routed INTEGER NOT NULL DEFAULT 0`,

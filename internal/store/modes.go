@@ -35,6 +35,19 @@ func (s *Store) RespondPlan(parent, expectedRequest, feedback string) error {
 	if err := respondPlanTx(tx, parent, expectedRequest, feedback); err != nil {
 		return err
 	}
+	if feedback == "" && expectedRequest != "" {
+		var task, child, transition string
+		if err := tx.QueryRow(`SELECT parent_id,coalesce(subtask_id,''),blocked_transition FROM input_requests WHERE id=?`, expectedRequest).Scan(&task, &child, &transition); err != nil {
+			return err
+		}
+		action := "approve_plan"
+		if transition == "rework_plan" {
+			action = "apply_repair"
+		}
+		if err := s.recordApproval(tx, task, child, action, ""); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
 }
 
@@ -95,8 +108,14 @@ func respondPlanTx(tx *sql.Tx, parent, expectedRequest, feedback string) error {
 func (in InputRequest) WorkerActivity() string {
 	switch in.Status {
 	case "planning":
+		if in.BlockedTransition == "conflict_fix" {
+			return "Preparing a conflict fix"
+		}
 		return "Preparing a rework plan"
 	case "approved":
+		if in.BlockedTransition == "local_revision" {
+			return "Revising the change before merge"
+		}
 		return "Applying the approved rework plan"
 	default:
 		return ""
@@ -124,7 +143,7 @@ func (in InputRequest) RecoveryHint() string {
 // RecentTaskSummaries gives the planner bounded context from the target branch.
 func (s *Store) RecentTaskSummaries(id, branch string) (string, error) {
 	rows, err := s.db.Query(`SELECT substr(prompt,1,200),status,coalesce(landing_commit,'') FROM parents
-		WHERE id!=? AND target_branch=? ORDER BY updated_at DESC LIMIT 20`, id, branch)
+		WHERE id!=? AND target_branch=? AND status NOT IN ('backlog','paused','cancelled') ORDER BY updated_at DESC LIMIT 20`, id, branch)
 	if err != nil {
 		return "", err
 	}

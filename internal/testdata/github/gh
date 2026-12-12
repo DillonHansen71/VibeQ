@@ -1,0 +1,106 @@
+#!/bin/sh
+# A tiny fixture for the API responses used by VibeQ. Only test data is
+# read. The Git operations above it still use a real local bare origin.
+set -eu
+dir=$VIBEQ_TEST_ORIGIN/fixture
+mkdir -p "$dir"
+test "$1" = api
+test "$2" = --hostname
+test "$3" = github.com
+shift 3
+sha() {
+    git --git-dir="$VIBEQ_TEST_ORIGIN" rev-parse "refs/heads/$1"
+}
+pull() {
+    printf '{"number":%s,"head":{"ref":"%s","sha":"%s","repo":{"full_name":"fixture/project"}},"base":{"ref":"main"}}' "$number" "$head" "$(sha "$head")"
+}
+next_number() {
+    n=1
+    while test -f "$dir/$n.ref"; do n=$((n+1)); done
+    echo "$n"
+}
+if test -f "$dir/offline"; then exit 1; fi
+case "$1" in
+    repos/fixture/project)
+        echo '{"full_name":"fixture/project","permissions":{"push":true}}' ;;
+    graphql)
+        number=$(sed -n 's/.*"number":\([0-9][0-9]*\).*/\1/p')
+        head=$(cat "$dir/$number.ref")
+        if test -e "$dir/$number.slow"; then
+            touch "$dir/$number.reading"
+            while test -e "$dir/$number.slow"; do sleep 0.05; done
+        fi
+        state=OPEN
+        merge=null
+        decision=REVIEW_REQUIRED
+        mode=CLEAN
+        checks=SUCCESS
+        mergeable=MERGEABLE
+        if test -e "$dir/$number.approved"; then decision=APPROVED; fi
+        if test -e "$dir/$number.failed"; then checks=FAILURE; mode=UNSTABLE; fi
+        if test -e "$dir/$number.blocked"; then mode=BLOCKED; fi
+        if test -e "$dir/$number.conflict"; then mergeable=CONFLICTING; mode=DIRTY; fi
+        if test -f "$dir/$number.merged"; then
+            state=MERGED
+            merge='{"oid":"'"$(cat "$dir/$number.merged")"'"}'
+        elif test -f "$dir/$number.closed"; then
+            state=CLOSED
+        elif test -f "$dir/$number.changes"; then
+            decision=CHANGES_REQUESTED
+        fi
+        headsha=$(sha "$head")
+        cat <<JSON
+{"data":{"repository":{"pullRequest":{
+ "number":$number,"title":"Test change","url":"https://github.com/fixture/project/pull/$number",
+ "state":"$state","reviewDecision":"$decision","mergeable":"$mergeable","mergeStateStatus":"$mode",
+ "headRefName":"$head","baseRefName":"main","baseRefOid":"$(sha main)","headRefOid":"$headsha","mergeCommit":$merge,
+ "commits":{"nodes":[{"commit":{"oid":"$headsha","statusCheckRollup":{"state":"$checks","contexts":{"totalCount":1,"nodes":[]}}}}]},
+ "comments":{"nodes":[{"author":{"login":"reader"},"body":"Keep the previous default"}]}
+}}}}
+JSON
+        ;;
+    'repos/fixture/project/pulls?'*)
+        head=$(printf '%s\n' "$1" | sed -n 's/.*%3Avibeq%2F\([a-f0-9]*\).*/vibeq\/\1/p')
+        number=1
+        while test -f "$dir/$number.ref"; do
+            if test "$head" = "$(cat "$dir/$number.ref")"; then
+                printf '['; pull; printf ']\n'; exit
+            fi
+            number=$((number+1))
+        done
+        echo '[]' ;;
+    repos/fixture/project/pulls/*/merge)
+        test "$2" = --method && test "$3" = PUT
+        number=$(printf '%s\n' "$1" | cut -d/ -f5)
+        head=$(cat "$dir/$number.ref")
+        cat > "$dir/$number.merge_request"
+        echo requested >> "$dir/$number.attempts"
+        test -f "$dir/$number.approved" && test ! -e "$dir/$number.merged"
+        current=$(sha "$head")
+        if test -f "$dir/$number.moved" || ! grep -q "\"sha\":\"$current\"" "$dir/$number.merge_request"; then
+            echo "409" >&2; exit 1
+        fi
+        base=$(sha main)
+        fixture_git() {
+            git --git-dir="$VIBEQ_TEST_ORIGIN" -c user.name=Fixture -c user.email=test@example.com "$@"
+        }
+        tree=$(fixture_git merge-tree --write-tree "$base" "$current")
+        if grep -q '"merge_method":"merge"' "$dir/$number.merge_request"; then
+            merged=$(fixture_git commit-tree "$tree" -p "$base" -p "$current" -m "Merge PR $number")
+        else
+            merged=$(fixture_git commit-tree "$tree" -p "$base" -m "Combine PR $number")
+        fi
+        fixture_git update-ref refs/heads/main "$merged" "$base"
+        echo "$merged" > "$dir/$number.merged"
+        test ! -f "$dir/drop-merge-response" || exit 1
+        printf '{"merged":true,"sha":"%s"}\n' "$merged" ;;
+    repos/fixture/project/pulls)
+        number=$(next_number)
+        cat > "$dir/$number.request"
+        head=$(sed -n 's/.*"head":"\(vibeq\/[a-f0-9]*\)".*/\1/p' "$dir/$number.request")
+        test -n "$head"
+        echo "$head" > "$dir/$number.ref"
+        test ! -f "$dir/drop-response" || exit 1
+        pull ;;
+    *) exit 17 ;;
+esac

@@ -57,7 +57,7 @@ func activeTask(task store.Task) bool {
 }
 
 func (m *Model) advanceMeter() {
-	if m.motion && !m.detail && !m.help && m.setup == nil && m.slashMenu() == nil {
+	if m.motion && !m.detail && m.guide == nil && m.setup == nil && m.slashMenu() == nil {
 		for _, task := range m.snap.Tasks {
 			if activeTask(task) {
 				m.frame = (m.frame + 1) % len(meterFrames)
@@ -70,12 +70,18 @@ func (m *Model) advanceMeter() {
 
 func taskMark(key string) string {
 	switch key {
-	case "complete":
+	case "complete", "published":
 		return "✓"
 	case "needs_input":
 		return "◆"
 	case "failed":
 		return "×"
+	case "paused":
+		return "Ⅱ"
+	case "cancelled":
+		return "×"
+	case "backlog":
+		return "◇"
 	case "queued":
 		return "○"
 	default:

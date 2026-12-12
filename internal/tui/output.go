@@ -9,14 +9,16 @@ import (
 	"vibeq/internal/tasklog"
 )
 
+var outputWhitespace = strings.NewReplacer("\r", "\n", "\t", "    ")
+
 // Subprocess output is text, never terminal instructions. This also shows
 // partial lines and converts carriage-return progress updates into new lines.
 func outputText(raw string) string {
 	s := ansi.Strip(strings.ToValidUTF8(raw, "�"))
 	s = strings.ReplaceAll(s, "\r\n", "\n")
-	s = strings.NewReplacer("\r", "\n", "\t", "    ").Replace(s)
+	s = outputWhitespace.Replace(s)
 	return strings.Trim(strings.Map(func(r rune) rune {
-		if r != '\n' && unicode.IsControl(r) {
+		if r != '\n' && (unicode.IsControl(r) || unicode.In(r, unicode.Bidi_Control)) {
 			return -1
 		}
 		return r

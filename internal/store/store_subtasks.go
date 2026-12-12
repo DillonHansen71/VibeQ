@@ -291,8 +291,10 @@ func (s *Store) requestSubtaskMerge(id string) error {
 	if sub.Status != "merge_pending" {
 		return fmt.Errorf("task %s is %s", id, sub.Status)
 	}
-	_, err = s.db.Exec(`UPDATE subtasks SET merge_requested = 1, updated_at = ? WHERE id = ?`, Now(), id)
-	return err
+	if sub.MergeRequested {
+		return nil
+	}
+	return s.ApproveMerge(Decision{Kind: "merge", ParentID: sub.ParentID, SubtaskID: sub.ID, Candidate: sub.CandidateCommit, WaitingFrom: sub.UpdatedAt})
 }
 
 func (s *Store) RearmSubtaskMerge(id string) error {
@@ -494,9 +496,7 @@ func (s *Store) HasPassingEvidenceSub(subtaskID, phase, commit, hash string) (bo
 }
 
 func (s *Store) subtaskPhases(subtaskID string) ([]PhaseAttempt, error) {
-	rows, err := s.db.Query(`SELECT id, parent_id, phase, status, IFNULL(criteria_hash, ''), IFNULL(commit_id, ''),
-		IFNULL(evidence, ''), tokens, started_at, IFNULL(finished_at, '')
-		FROM phase_attempts WHERE subtask_id = ? ORDER BY started_at`, subtaskID)
+	rows, err := s.db.Query(`SELECT `+phaseCols+` FROM phase_attempts WHERE subtask_id = ? ORDER BY started_at`, subtaskID)
 	if err != nil {
 		return nil, err
 	}

@@ -9,14 +9,16 @@ import (
 	"path/filepath"
 	"strings"
 
+	"vibeq/internal/gitx"
 	"vibeq/internal/paths"
 )
 
 // Config is the project configuration snapshotted onto each task at submit time.
 type Config struct {
-	Harnesses []string          `json:"harnesses,omitempty"`
-	Prompts   map[string]string `json:"prompts,omitempty"`
-	Team      Team              `json:"team,omitempty"`
+	Assignment string            `json:"assignment,omitempty"` // One-time routing choice in the submitted snapshot.
+	Harnesses  []string          `json:"harnesses,omitempty"`
+	Prompts    map[string]string `json:"prompts,omitempty"`
+	Team       Team              `json:"team,omitempty"`
 	QueueSettings
 	Profile        Profile          `json:"profile"`
 	Profiles       []Profile        `json:"profiles,omitempty"`
@@ -57,6 +59,23 @@ type Commands struct {
 	Acceptance []string `json:"acceptance"`
 	Route      []string `json:"route,omitempty"`
 	Rework     []string `json:"rework,omitempty"`
+}
+
+// FormattingCheck is the minimum check in a guided project.
+const FormattingCheck = `git diff --check "$VIBEQ_BASE" "$VIBEQ_COMMIT"`
+
+// Placeholder identifies the no-op commands in older default settings.
+func Placeholder(cmd []string) bool {
+	if len(cmd) == 1 {
+		return cmd[0] == "true" || cmd[0] == "/bin/true" || cmd[0] == "/usr/bin/true"
+	}
+	if len(cmd) == 3 && cmd[0] == "sh" && cmd[1] == "-c" {
+		switch strings.TrimSpace(cmd[2]) {
+		case "true", ":", "exit 0":
+			return true
+		}
+	}
+	return false
 }
 
 func Default() Config {
@@ -110,13 +129,16 @@ func Load(repo string) (Config, error) {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	if settings.Team != nil {
-		cfg.Commands.Acceptance = []string{"sh", "-c", `git diff --check "$VIBEQ_BASE" "$VIBEQ_COMMIT"`}
+		cfg.Commands.Acceptance = []string{"sh", "-c", FormattingCheck}
 	}
 	if err := json.Unmarshal(b, &cfg); err != nil {
 		return Config{}, fmt.Errorf("config: %w", err)
 	}
 	if cfg.ParallelTasks < 1 {
 		return Config{}, fmt.Errorf("parallel_tasks must be at least 1")
+	}
+	if err := cfg.AssistantLimits.validate(); err != nil {
+		return Config{}, err
 	}
 	if cfg.RetryLimit < 0 {
 		cfg.RetryLimit = 0
@@ -187,16 +209,23 @@ func Ensure(repo string) error {
 	if err != nil {
 		return err
 	}
+	if err := EnsureStorage(top); err != nil {
+		return err
+	}
+	_, err = Load(top)
+	return err
+}
+
+// EnsureStorage prepares local state for a known repository root.
+// Reading a saved request receipt does not require current settings.
+func EnsureStorage(top string) error {
 	if err := os.MkdirAll(paths.Worktrees(top), 0o755); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(paths.Hooks(top), 0o755); err != nil {
 		return err
 	}
-	if _, err := Load(top); err != nil {
-		return err
-	}
-	return exclude(top)
+	return gitx.ExcludeLocally(top, ".vibeq/")
 }
 
 func Discover() []string {
@@ -225,33 +254,4 @@ func gitTop(repo string) (string, error) {
 		return "", fmt.Errorf("not a git repository: %s", strings.TrimSpace(string(out)))
 	}
 	return strings.TrimSpace(string(out)), nil
-}
-
-func exclude(repo string) error {
-	cmd := exec.Command("git", "-C", repo, "rev-parse", "--absolute-git-dir")
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("git dir: %s", strings.TrimSpace(string(out)))
-	}
-	gitDir := strings.TrimSpace(string(out))
-	path := filepath.Join(gitDir, "info", "exclude")
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	existing, _ := os.ReadFile(path)
-	if strings.Contains(string(existing), ".vibeq/") {
-		return nil
-	}
-	f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	if len(existing) > 0 && !strings.HasSuffix(string(existing), "\n") {
-		if _, err := f.WriteString("\n"); err != nil {
-			return err
-		}
-	}
-	_, err = f.WriteString(".vibeq/\n")
-	return err
 }

@@ -9,7 +9,6 @@ import (
 	"io"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"vibeq/internal/config"
 	"vibeq/internal/store"
@@ -95,7 +94,21 @@ func readMessages(input io.Reader, stream io.Writer, usage map[string]int64, mod
 	return result, nil
 }
 
-func execAssistant(ctx context.Context, st *store.Store, parent, dir string, argv, env []string, stream *tasklog.Writer, a config.Assistant, review bool) (string, *int, error) {
+func execAssistant(ctx context.Context, st *store.Store, parent, dir string, argv, env []string, stream *tasklog.Writer, a config.Assistant, step string) (result string, count *int, failure error) {
+	if len(argv) == 0 {
+		stream.Close()
+		return "", nil, errors.New("empty command")
+	}
+	ctx, finish, err := beginAssistant(ctx, parent, argv[0], step)
+	if err != nil {
+		stream.Close()
+		return "", nil, err
+	}
+	defer func() { failure = finish(failure) }()
+	review := step == "review"
+	if !review && a.Assistant != "" {
+		env = withReport(env)
+	}
 	if filepath.Base(a.Assistant) == "codex" {
 		var usage map[string]int64
 		out, tokens, err := runCommand(ctx, dir, argv, env, stream, func(stderr string) { usage = codexExecUsage(stderr, a.Model) })
@@ -106,11 +119,9 @@ func execAssistant(ctx context.Context, st *store.Store, parent, dir string, arg
 		return out, tokens, err
 	}
 	if filepath.Base(a.Assistant) != "claude" && filepath.Base(a.Assistant) != "grok" && filepath.Base(a.Assistant) != "opencode" {
-		return execCmd(ctx, dir, argv, env, stream)
+		return runCommand(ctx, dir, argv, env, stream, nil)
 	}
 	defer stream.Close()
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Minute)
-	defer cancel()
 	values := map[string]string{}
 	for _, entry := range env {
 		key, value, _ := strings.Cut(entry, "=")

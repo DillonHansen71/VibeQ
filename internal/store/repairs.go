@@ -34,7 +34,7 @@ func (s *Store) QueueRepair(parent, child, phase, summary, evidence string) erro
 }
 
 func (s *Store) NextRepair(busy []string) (InputRequest, bool, error) {
-	in, err := scanInput(s.db.QueryRow(`SELECT `+inputCols+` FROM input_requests WHERE parent_id NOT IN (SELECT value FROM json_each(?)) AND blocked_transition='rework_plan' AND status IN ('planning','approved') ORDER BY created_at LIMIT 1`, busyParents(busy)))
+	in, err := scanInput(s.db.QueryRow(`SELECT `+inputCols+` FROM input_requests WHERE parent_id NOT IN (SELECT value FROM json_each(?)) AND ((blocked_transition='rework_plan' AND status IN ('planning','approved')) OR (blocked_transition='local_revision' AND status='approved')) ORDER BY created_at LIMIT 1`, busyParents(busy)))
 	if errors.Is(err, sql.ErrNoRows) {
 		return in, false, nil
 	}

@@ -31,6 +31,9 @@ func validationFailed(st *store.Store, task store.Parent, child, phase, summary,
 }
 
 func processRepair(ctx context.Context, st *store.Store, repo string, in store.InputRequest) error {
+	if in.BlockedTransition == "local_revision" {
+		return reviseLocal(ctx, st, repo, in)
+	}
 	task, err := st.GetParent(in.ParentID)
 	if err != nil {
 		return err
@@ -77,20 +80,14 @@ func processRepair(ctx context.Context, st *store.Store, repo string, in store.I
 		}
 		return st.SetRepairProposal(in, evidence+"\n\nRework plan\n"+plan, task.Mode == config.Vibing && in.Response == "" && !strings.HasPrefix(in.Summary, "corrective retry limit exhausted") && n < cfg.RetryLimit)
 	}
-	argv := cfg.Commands.Rework
-	if len(argv) == 0 {
-		argv = findProfile(cfg, profile).Work
-	}
-	if len(argv) == 0 {
-		argv = cfg.Commands.Work
-	}
+	argv := repairCommand(cfg, profile)
 	dir := paths.Worktree(repo, "repair-"+in.ID)
 	if err := gitx.EnsureDetached(repo, dir, commit); err != nil {
 		return st.RepairError(in, err.Error())
 	}
 	defer gitx.RemoveWorktree(repo, dir)
 	env = append(env, "VIBEQ_TASK_PROMPT="+prompt, "VIBEQ_PLAN="+in.Evidence, "VIBEQ_PROMPT="+prompt+"\nRepair the failed validation:\n"+in.Evidence)
-	out, tokens, err := execAssistant(ctx, st, task.ID, dir, argv, phaseEnv(env, cfg, "rework"), tasklog.Open(repo, task.ID, repairLabel+"Repair"), cfg.Team.Worker(profile, true), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, dir, argv, phaseEnv(env, cfg, "rework"), tasklog.Open(repo, task.ID, repairLabel+"Repair"), cfg.Team.Worker(profile, true), "repair")
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()

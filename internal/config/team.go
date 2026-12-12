@@ -33,9 +33,11 @@ func NeedsSetup(repo string) bool {
 	if json.Unmarshal(data, &fields) != nil {
 		return false
 	}
-	delete(fields, "prompts")
-	delete(fields, "parallel_tasks")
-	delete(fields, "auto_merge")
+	// Project preferences can be saved before a person has chosen any
+	// assistants. They do not turn the example command into a work profile.
+	for _, key := range []string{"prompts", "parallel_tasks", "auto_merge", "conflict_policy", "assistant_limits"} {
+		delete(fields, key)
+	}
 	return len(fields) == 0
 }
 
@@ -255,4 +257,21 @@ func (a Assistant) Invocation(readOnly bool) []string {
 func FrontendRequest(prompt string) bool {
 	prompt = strings.ToLower(strings.TrimSpace(prompt))
 	return strings.HasPrefix(prompt, "design:") || strings.HasPrefix(prompt, "[ui]")
+}
+
+// UseDesignRole is shared by routing and the board's pre-start preview.
+func (cfg Config) UseDesignRole(prompt string) bool {
+	_, ok := cfg.Team["frontend"]
+	return ok && cfg.Assignment == "" && FrontendRequest(prompt)
+}
+
+// HasProfile is evaluated against the saved team, including custom roles.
+func (cfg Config) HasProfile(name string) bool {
+	if name == "" {
+		return false
+	}
+	if name == cfg.Profile.Name {
+		return true
+	}
+	return slices.ContainsFunc(cfg.Profiles, func(p Profile) bool { return p.Name == name })
 }

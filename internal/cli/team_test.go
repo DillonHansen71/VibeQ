@@ -106,8 +106,8 @@ func TestGrokAndOpenCodeAssignmentsRun(t *testing.T) {
 		"opencode": `#!/bin/sh
 set -eu
 case "$*" in
-  'run --agent plan --variant deep --format json') cat >/dev/null; text=PASS ;;
-  'run --agent build --variant deep --format json') cat > task.txt; text="Wrote task" ;;
+  'run --agent plan --variant deep --format json') if grep -q VIBEQ_TRY;then exit 9;fi; text=PASS ;;
+  'run --agent build --variant deep --format json') cat > task.txt; grep -q "VIBEQ_SUMMARY=" task.txt; grep -q "VIBEQ_TRY=" task.txt; grep -q "VIBEQ_NOTE=" task.txt; text='VIBEQ_SUMMARY=Wrote task.\nVIBEQ_TRY=Find your new task.\nVIBEQ_NOTE=Confirm the wording.' ;;
   'export ses_1') echo '{"messages":[{"info":{"id":"msg_1","providerID":"local","modelID":"builder"}}]}'; exit 0;;
   *) exit 2;;
 esac
@@ -128,6 +128,9 @@ echo '{"type":"result","result":"Write the file","modelUsage":{"grok-resolved":{
 	run(t, repo, "submit", "--mode", "vibing", "--branch", "main", "Write a task file")
 	run(t, repo, "worker", "--once")
 	task := taskNamed(t, snap(t, repo), "Write a task")
+	if g := task.Guidance(); len(g) != 1 || g[0].Try != "Find your new task." || g[0].Note != "Confirm the wording." || !strings.Contains(task.CheckLimit(), "Formatting") {
+		t.Fatal(g, task.Checks())
+	}
 	if task.Status != "complete" || task.ModelTokens["local/builder"] != 20 || task.ModelTokens["grok-resolved"] != 11 {
 		t.Fatalf("status %s, usage %v", task.Status, task.ModelTokens)
 	}

@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Route the fixture GitHub URL to a real, local bare repository. Run every
+# other Git operation normally, with network protocols disabled by the test.
+set -eu
+: "${VIBEQ_TEST_ORIGIN:?}" "${VIBEQ_TEST_GIT:?}"
+args=()
+for arg in "$@"; do
+    if test "$arg" = "https://github.com/fixture/project.git"; then
+        case " $* " in
+          *" push "*|*" fetch "*|*" ls-remote "*) arg=$VIBEQ_TEST_ORIGIN;;
+        esac
+    fi
+    args+=("$arg")
+done
+exec "$VIBEQ_TEST_GIT" "${args[@]}"

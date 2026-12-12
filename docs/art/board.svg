@@ -1,0 +1,164 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1340" height="578" viewBox="0 0 1340 578" role="img" aria-labelledby="title desc">
+<title id="title">VibeQ project board</title>
+<desc id="desc">Example terminal session with 15 sample requests, four waiting for earlier changes and three decisions to review.</desc>
+<rect width="100%" height="100%" rx="12" fill="#111b22"/>
+<g font-family="Noto Sans Mono, DejaVu Sans Mono, Consolas, monospace" font-size="16.5" xml:space="preserve">
+  <text x="20" y="32" fill="#96e8cf" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">╭─────╮</text>
+  <text x="110" y="32" fill="#96e8cf" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">VibeQ</text>
+  <text x="20" y="53" fill="#96e8cf" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="40" y="53" fill="#ffb27e" textLength="30" lengthAdjust="spacingAndGlyphs">▂▆▄</text>
+  <text x="80" y="53" fill="#96e8cf" font-weight="bold" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="110" y="53" fill="#e0e8ea" textLength="490" lengthAdjust="spacingAndGlyphs">project · main · vibing · Needs me 3 · New /recap</text>
+  <text x="20" y="74" fill="#96e8cf" font-weight="bold" textLength="70" lengthAdjust="spacingAndGlyphs">╰─────╲</text>
+  <text x="20" y="95" fill="#96e8cf" font-weight="bold" textLength="310" lengthAdjust="spacingAndGlyphs">Board · 15 tasks · All branches</text>
+  <text x="20" y="116" fill="#c3bafa" textLength="90" lengthAdjust="spacingAndGlyphs">Backlog 4</text>
+  <text x="260" y="116" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="280" y="116" fill="#c3bafa" textLength="90" lengthAdjust="spacingAndGlyphs">Waiting 4</text>
+  <text x="520" y="116" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="540" y="116" fill="#c3bafa" textLength="90" lengthAdjust="spacingAndGlyphs">Working 1</text>
+  <text x="780" y="116" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="800" y="116" fill="#96e8cf" font-weight="bold" textLength="80" lengthAdjust="spacingAndGlyphs">Review 2</text>
+  <text x="1040" y="116" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1060" y="116" fill="#c3bafa" textLength="60" lengthAdjust="spacingAndGlyphs">Done 4</text>
+  <text x="20" y="137" fill="#c3bafa" textLength="230" lengthAdjust="spacingAndGlyphs">───────────────────────</text>
+  <text x="260" y="137" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="280" y="137" fill="#c3bafa" textLength="230" lengthAdjust="spacingAndGlyphs">───────────────────────</text>
+  <text x="520" y="137" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="540" y="137" fill="#c3bafa" textLength="230" lengthAdjust="spacingAndGlyphs">───────────────────────</text>
+  <text x="780" y="137" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="800" y="137" fill="#96e8cf" font-weight="bold" textLength="230" lengthAdjust="spacingAndGlyphs">━━━━━━━━━━━━━━━━━━━━━━━</text>
+  <text x="1040" y="137" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1060" y="137" fill="#c3bafa" textLength="230" lengthAdjust="spacingAndGlyphs">───────────────────────</text>
+  <text x="20" y="158" fill="#e0e8ea" textLength="220" lengthAdjust="spacingAndGlyphs">◇ Allow saved invoices</text>
+  <text x="260" y="158" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="280" y="158" fill="#e0e8ea" textLength="170" lengthAdjust="spacingAndGlyphs">○ Explain the new</text>
+  <text x="520" y="158" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="540" y="158" fill="#e0e8ea" textLength="180" lengthAdjust="spacingAndGlyphs">◆ Remove duplicate</text>
+  <text x="780" y="158" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <rect x="800" y="142" width="230" height="21" fill="#264b47"/>
+  <text x="800" y="158" fill="#c5f5e6" font-weight="bold" textLength="220" lengthAdjust="spacingAndGlyphs">&gt; Redesign the invoice</text>
+  <text x="1040" y="158" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1060" y="158" fill="#e0e8ea" textLength="220" lengthAdjust="spacingAndGlyphs">✓ Update the printable</text>
+  <text x="40" y="179" fill="#e0e8ea" textLength="190" lengthAdjust="spacingAndGlyphs">in account settings</text>
+  <text x="260" y="179" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="179" fill="#e0e8ea" textLength="130" lengthAdjust="spacingAndGlyphs">invoice total</text>
+  <text x="520" y="179" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="560" y="179" fill="#e0e8ea" textLength="80" lengthAdjust="spacingAndGlyphs">reminder</text>
+  <text x="780" y="179" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <rect x="800" y="163" width="230" height="21" fill="#264b47"/>
+  <text x="820" y="179" fill="#c5f5e6" font-weight="bold" textLength="150" lengthAdjust="spacingAndGlyphs">settings screen</text>
+  <text x="1040" y="179" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="179" fill="#e0e8ea" textLength="70" lengthAdjust="spacingAndGlyphs">receipt</text>
+  <text x="40" y="200" fill="#a5b7ba" textLength="160" lengthAdjust="spacingAndGlyphs">Grok Bot → Codex</text>
+  <text x="260" y="200" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="200" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">Lee → Codex</text>
+  <text x="520" y="200" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="560" y="200" fill="#a5b7ba" textLength="150" lengthAdjust="spacingAndGlyphs">Product → Codex</text>
+  <text x="780" y="200" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="200" fill="#a5b7ba" textLength="170" lengthAdjust="spacingAndGlyphs">Grok Bot → Claude</text>
+  <text x="1040" y="200" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="200" fill="#a5b7ba" textLength="60" lengthAdjust="spacingAndGlyphs">Claude</text>
+  <text x="40" y="221" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">High · main</text>
+  <text x="260" y="221" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="221" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">High · main</text>
+  <text x="520" y="221" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="560" y="221" fill="#a5b7ba" textLength="70" lengthAdjust="spacingAndGlyphs">staging</text>
+  <text x="780" y="221" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="221" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="1040" y="221" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="221" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="40" y="242" fill="#a5b7ba" textLength="150" lengthAdjust="spacingAndGlyphs">Saved for later</text>
+  <text x="260" y="242" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="242" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">Waits for 1</text>
+  <text x="520" y="242" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="560" y="242" fill="#ffa0a8" textLength="110" lengthAdjust="spacingAndGlyphs">Needs input</text>
+  <text x="780" y="242" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="242" fill="#c3bafa" textLength="130" lengthAdjust="spacingAndGlyphs">Approve merge</text>
+  <text x="1040" y="242" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="242" fill="#96e8bb" textLength="140" lengthAdjust="spacingAndGlyphs">Merged locally</text>
+  <text x="260" y="263" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="520" y="263" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="263" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="263" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="20" y="284" fill="#e0e8ea" textLength="230" lengthAdjust="spacingAndGlyphs">◇ Print renewal receipt</text>
+  <text x="260" y="284" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="280" y="284" fill="#e0e8ea" textLength="210" lengthAdjust="spacingAndGlyphs">○ Preview the invoice</text>
+  <text x="520" y="284" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="284" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="800" y="284" fill="#e0e8ea" textLength="160" lengthAdjust="spacingAndGlyphs">● Export account</text>
+  <text x="1040" y="284" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1060" y="284" fill="#e0e8ea" textLength="220" lengthAdjust="spacingAndGlyphs">✓ Add an export to CSV</text>
+  <text x="260" y="305" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="305" fill="#e0e8ea" textLength="100" lengthAdjust="spacingAndGlyphs">on a phone</text>
+  <text x="520" y="305" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="305" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="305" fill="#e0e8ea" textLength="80" lengthAdjust="spacingAndGlyphs">activity</text>
+  <text x="1040" y="305" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="305" fill="#e0e8ea" textLength="200" lengthAdjust="spacingAndGlyphs">for purchase history</text>
+  <text x="40" y="326" fill="#a5b7ba" textLength="160" lengthAdjust="spacingAndGlyphs">Grok Bot → Codex</text>
+  <text x="260" y="326" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="326" fill="#a5b7ba" textLength="170" lengthAdjust="spacingAndGlyphs">Grok Bot → Claude</text>
+  <text x="520" y="326" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="326" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="326" fill="#a5b7ba" textLength="160" lengthAdjust="spacingAndGlyphs">Grok Bot → Codex</text>
+  <text x="1040" y="326" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="326" fill="#a5b7ba" textLength="50" lengthAdjust="spacingAndGlyphs">Codex</text>
+  <text x="40" y="347" fill="#a5b7ba" textLength="130" lengthAdjust="spacingAndGlyphs">Low · release</text>
+  <text x="260" y="347" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="347" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="520" y="347" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="347" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="347" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="1040" y="347" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="347" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="40" y="368" fill="#a5b7ba" textLength="150" lengthAdjust="spacingAndGlyphs">Saved for later</text>
+  <text x="260" y="368" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="368" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">Waits for 1</text>
+  <text x="520" y="368" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="368" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="820" y="368" fill="#c3bafa" textLength="130" lengthAdjust="spacingAndGlyphs">Approve merge</text>
+  <text x="1040" y="368" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="368" fill="#96e8bb" textLength="140" lengthAdjust="spacingAndGlyphs">Merged locally</text>
+  <text x="260" y="389" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="520" y="389" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="389" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="389" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="20" y="410" fill="#e0e8ea" textLength="150" lengthAdjust="spacingAndGlyphs">◇ Design: Add a</text>
+  <text x="260" y="410" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="280" y="410" fill="#e0e8ea" textLength="220" lengthAdjust="spacingAndGlyphs">○ Send a retry receipt</text>
+  <text x="520" y="410" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="410" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="410" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1060" y="410" fill="#e0e8ea" textLength="220" lengthAdjust="spacingAndGlyphs">✓ Show the saved email</text>
+  <text x="40" y="431" fill="#e0e8ea" textLength="140" lengthAdjust="spacingAndGlyphs">discount field</text>
+  <text x="260" y="431" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="520" y="431" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="431" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="431" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="431" fill="#e0e8ea" textLength="210" lengthAdjust="spacingAndGlyphs">preferences on the m…</text>
+  <text x="40" y="452" fill="#a5b7ba" textLength="170" lengthAdjust="spacingAndGlyphs">Grok Bot → Claude</text>
+  <text x="260" y="452" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="452" fill="#a5b7ba" textLength="150" lengthAdjust="spacingAndGlyphs">Product → Codex</text>
+  <text x="520" y="452" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="452" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="452" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="452" fill="#a5b7ba" textLength="60" lengthAdjust="spacingAndGlyphs">Claude</text>
+  <text x="40" y="473" fill="#a5b7ba" textLength="130" lengthAdjust="spacingAndGlyphs">Low · release</text>
+  <text x="260" y="473" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="473" fill="#a5b7ba" textLength="70" lengthAdjust="spacingAndGlyphs">staging</text>
+  <text x="520" y="473" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="473" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="473" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="473" fill="#a5b7ba" textLength="40" lengthAdjust="spacingAndGlyphs">main</text>
+  <text x="40" y="494" fill="#a5b7ba" textLength="150" lengthAdjust="spacingAndGlyphs">Saved for later</text>
+  <text x="260" y="494" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="300" y="494" fill="#a5b7ba" textLength="110" lengthAdjust="spacingAndGlyphs">Waits for 1</text>
+  <text x="520" y="494" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="780" y="494" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1040" y="494" fill="#50666d" textLength="10" lengthAdjust="spacingAndGlyphs">│</text>
+  <text x="1080" y="494" fill="#96e8bb" textLength="140" lengthAdjust="spacingAndGlyphs">Merged locally</text>
+  <text x="20" y="515" fill="#50666d" textLength="1300" lengthAdjust="spacingAndGlyphs">──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────</text>
+  <text x="20" y="536" fill="#e0e8ea" textLength="630" lengthAdjust="spacingAndGlyphs">Grok Bot → Claude · main · Redesign the invoice settings screen</text>
+  <text x="20" y="557" fill="#a5b7ba" textLength="910" lengthAdjust="spacingAndGlyphs">Enter open · f filter · ? help · Tab prompt · b list · i Needs me · ↑↓←→ move · Ctrl+F find</text>
+</g>
+</svg>

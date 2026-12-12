@@ -9,15 +9,17 @@ import (
 	"strings"
 )
 
-const inputCols = "id,parent_id,IFNULL(subtask_id,''),phase,blocked_transition,summary,IFNULL(evidence,''),status,IFNULL(response,''),created_at,IFNULL(resolved_at,''),discussion"
+const inputCols = "id,parent_id,IFNULL(subtask_id,''),phase,blocked_transition,summary,IFNULL(evidence,''),status,IFNULL(response,''),created_at,IFNULL(resolved_at,''),discussion,conflict"
 
 type Turn struct {
-	Role      string `json:"role"`
-	Message   string `json:"message"`
-	Action    string `json:"action,omitempty"`
-	Proposal  string `json:"proposal,omitempty"`
-	Candidate string `json:"candidate,omitempty"`
-	Target    string `json:"target,omitempty"`
+	Actor      string `json:"actor,omitempty"`
+	Role       string `json:"role"`
+	Message    string `json:"message"`
+	Action     string `json:"action,omitempty"`
+	Proposal   string `json:"proposal,omitempty"`
+	Candidate  string `json:"candidate,omitempty"`
+	Target     string `json:"target,omitempty"`
+	Resolution string `json:"resolution,omitempty"`
 }
 
 func (in InputRequest) LastTurn() Turn {
@@ -30,6 +32,11 @@ func (in InputRequest) LastTurn() Turn {
 // Only the recorded transition determines which actions the assistant may offer.
 func (in InputRequest) Actions() []string {
 	switch {
+	case in.BlockedTransition == "conflict_fix":
+		if in.Conflict != nil && in.Conflict.Resolution != "" {
+			return []string{"apply_fix"}
+		}
+		return nil
 	case in.BlockedTransition == "rework_plan":
 		return []string{"apply_repair"}
 	case in.Phase == "plan":
@@ -46,7 +53,7 @@ func (in InputRequest) Actions() []string {
 var ErrDiscussionChanged = errors.New("This question has changed. Read the latest message before replying.")
 
 func (s *Store) NextDiscussion(busy []string) (InputRequest, bool, error) {
-	in, err := scanInput(s.db.QueryRow(`SELECT `+inputCols+` FROM input_requests WHERE status='open'
+	in, err := scanInput(s.db.QueryRow(`SELECT `+inputCols+` FROM input_requests WHERE status='open' AND blocked_transition!='conflict_fix'
 		AND parent_id NOT IN (SELECT value FROM json_each(?))
 		AND coalesce(json_extract(discussion,'$[#-1].role'),'user') IN ('user','event')
 		ORDER BY created_at,id LIMIT 1`, busyParents(busy)))
@@ -66,6 +73,7 @@ func (s *Store) addTurn(in InputRequest, turn Turn, decision *Turn) error {
 	defer tx.Rollback()
 	if decision != nil {
 		turn.Candidate, turn.Target = decision.Candidate, decision.Target
+		turn.Resolution = decision.Resolution
 		turn.Action, turn.Proposal = decision.Action, decision.Proposal
 	}
 	encoded, err := json.Marshal(turn)
@@ -89,6 +97,13 @@ func (s *Store) addTurn(in InputRequest, turn Turn, decision *Turn) error {
 		if err := enactDecision(tx, in, *decision); err != nil {
 			return err
 		}
+		revision := decision.Resolution
+		if revision == "" {
+			revision = decision.Candidate
+		}
+		if err := s.recordApproval(tx, in.ParentID, in.SubtaskID, decision.Action, revision); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -98,21 +113,38 @@ func (s *Store) Reply(in InputRequest, message string) error {
 	if message == "" || in.LastTurn().Role == "user" {
 		return fmt.Errorf("wait for the assistant's reply")
 	}
-	return s.addTurn(in, Turn{Role: "user", Message: message}, nil)
+	if in.BlockedTransition == "conflict_fix" {
+		return s.RequestFix(in, message)
+	}
+	return s.addTurn(in, Turn{Role: "user", Actor: s.actor, Message: message}, nil)
 }
 
 func (s *Store) AcceptDecision(in InputRequest) error {
+	if in.FixNotice != "" {
+		return errors.New(in.FixNotice)
+	}
 	last := in.LastTurn()
 	if last.Role != "assistant" || last.Proposal == "" {
 		return fmt.Errorf("there is no next step to accept yet")
 	}
-	return s.addTurn(in, Turn{Role: "user", Message: "I agree. Go ahead."}, &last)
+	return s.addTurn(in, Turn{Role: "user", Actor: s.actor, Message: "I agree. Go ahead."}, &last)
 }
 
 func (s *Store) Answer(in InputRequest, answer Turn, agreed bool) error {
+	if in.BlockedTransition == "conflict_fix" {
+		return ErrDiscussionChanged
+	}
 	var decision *Turn
 	if agreed && len(in.Discussion) >= 2 && in.LastTurn().Role == "user" {
 		previous := in.Discussion[len(in.Discussion)-2]
+		if in.LastTurn().Actor != "" {
+			// A model interpreting a bot reply must never turn permission
+			// to discuss a request into approval for another action.
+			answer.Message = "This reply was saved. The proposal still needs separate approval."
+			answer.Action, answer.Proposal = previous.Action, previous.Proposal
+			answer.Target, answer.Candidate = previous.Target, previous.Candidate
+			return s.addTurn(in, answer, nil)
+		}
 		if previous.Role == "assistant" && previous.Proposal != "" && (answer.Action == "" || (answer.Action == previous.Action && answer.Proposal == previous.Proposal)) {
 			decision = &previous
 		}
@@ -121,6 +153,23 @@ func (s *Store) Answer(in InputRequest, answer Turn, agreed bool) error {
 }
 
 func enactDecision(tx *sql.Tx, in InputRequest, choice Turn) error {
+	if in.BlockedTransition == "conflict_fix" {
+		c := in.Conflict
+		if choice.Action != "apply_fix" || c == nil || c.Resolution == "" || c.Candidate != choice.Candidate || c.Target != choice.Target || c.Resolution != choice.Resolution {
+			return ErrDiscussionChanged
+		}
+		var matching bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM input_requests
+			WHERE id=? AND blocked_transition='conflict_fix' AND status='open'
+			AND json_extract(conflict,'$.candidate')=? AND json_extract(conflict,'$.target')=?
+			AND json_extract(conflict,'$.resolution')=? AND json_extract(discussion,'$[#-2].resolution')=?)`,
+			in.ID, c.Candidate, c.Target, c.Resolution, c.Resolution).Scan(&matching); err != nil {
+			return err
+		}
+		if !matching {
+			return ErrDiscussionChanged
+		}
+	}
 	if (!slices.Contains(in.Actions(), choice.Action) && !(choice.Action == "retry" && in.LastTurn().Role == "notice" && in.Phase != "plan" && in.BlockedTransition != "rework_plan")) || choice.Proposal == "" {
 		return fmt.Errorf("this next step is unavailable for the current question")
 	}
@@ -181,6 +230,9 @@ func (s *Store) PastDiscussions(parent string) ([]InputRequest, error) {
 // The offline fallback retries only the selected request. A repair planner
 // failure must go back to planning, even when the assistant is unavailable.
 func (s *Store) RetryQuestion(in InputRequest) error {
+	if in.BlockedTransition == "conflict_fix" {
+		return s.RequestFix(in, "")
+	}
 	if in.LastTurn().Role != "notice" || in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
 		return ErrDiscussionChanged
 	}

@@ -143,3 +143,14 @@ func (s *Store) ResumeCheckout(in InputRequest) error {
 	}
 	return tx.Commit()
 }
+
+// LandedRequest supplies intent for the other side of a conflict only when
+// this project recorded delivery of exactly that target revision.
+func (s *Store) LandedRequest(branch, commit string) (string, error) {
+	var prompt string
+	err := s.db.QueryRow(`SELECT coalesce((SELECT substr(p.prompt,1,1500)
+		FROM merge_attempts a JOIN parents p ON p.id=a.parent_id
+		WHERE a.branch=? AND a.landing_commit=? AND a.status='delivered'
+		ORDER BY a.closed_at DESC LIMIT 1),'')`, branch, commit).Scan(&prompt)
+	return prompt, err
+}

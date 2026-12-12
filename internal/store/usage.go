@@ -85,7 +85,7 @@ func (task *Task) includePhaseTokens() {
 				if model == "" && len(cfg.Commands.Rework) == 0 {
 					model = workModel
 				}
-			case "model_review":
+			case "model_review", "conflict_review":
 				model = cfg.Team.For("review").Model
 			}
 			if model == "" {

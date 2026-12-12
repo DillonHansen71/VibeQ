@@ -8,24 +8,36 @@ Source: [`diagrams/overview.d2`](diagrams/overview.d2).
 
 ## Submit
 
-Submission checks that the branch exists and reads `refs/heads/<branch>`. The worker saves these fields on the parent.
+Submission checks that the branch exists and reads `refs/heads/<branch>`. For immediate work the worker saves these fields on the parent.
 
 - status `queued`
 - the selected mode, defaulting to `vibing`
 - the prompt, the target branch, and the base commit
 - a JSON snapshot of the config and the separate acceptance override from `--check` or `/check` when you set one
 
+Choosing **Ctrl+S** or `submit --backlog` creates a saved request with status `backlog`. The worker leaves it alone until you press **s** or use `vibeq start`. Starting keeps the saved settings and refreshes the base from the selected local branch.
+
 The CLI prints the task id. The TUI flashes `queued <id>`. The parent is childless at this moment. Routing, which may add subtasks, happens on the worker.
 
 The worker runs up to two independent prompts concurrently by default. Open `/parallel` to change the project's work limit while the worker runs. Lowering it allows existing work to finish before admitting more. A parent and its subtasks share one slot, and a task waiting for a person or a merge frees its work slot. A separate slot handles one merge at a time for the entire project.
+
+Use [**/limits**](../README.md#see-which-assistants-are-busy) for a limit shared by all roles using the same program in this project. This covers planning, automatic assignment, discussions, work, review, revisions and repairs. A waiting call holds its task or merge slot. Calls start in the order they reach that assistant. A review that runs out of time pauses for another review. It does not authorize a change to the candidate.
+
+VibeQ groups common script interpreters under **Custom commands**. Limits apply to the program VibeQ starts. A script can launch other tools that VibeQ cannot count individually. Project acceptance checks and custom routing commands keep their own ten-minute timeout. Current calls are recorded locally until they finish. Restarting the worker clears leftover activity records after an interruption.
 
 Vibes pauses after routing so you can review the proposed work in task details or CLI status. Approval releases work. A revision adds your feedback to the prompt and routes a new proposal. The Vibes and Vibing routers receive recent task summaries for the target branch in `VIBEQ_TASK_CONTEXT`. All planners receive recent branch history and operate in a private checkout. An accepted plan reaches work through `VIBEQ_PLAN` and `VIBEQ_PROMPT`. Vibing accepts the plan automatically and saves a checklist. Vibe Maxing also accepts its plan automatically, requests the merge itself, and records verification as skipped on the candidate and landing, including the final parent check.
 
 A schedule uses the same insert and preserves its selected mode. `schedule add` stores `next_run` as the current time, so the row is due immediately. Timezone and missed-run are stored on the row. The worker starts at most one occurrence while the schedule's active parent is `queued`, `running`, or `merge pending`. After completion the worker waits for a later due time.
 
+## Wait for earlier requests
+
+`submit --after` and the [Start after picker](merges.md) save task IDs in `task_dependencies`. The worker waits for all prerequisites to reach `complete` on the same project and branch. It verifies their delivered revisions against the current target before planning. The local merge path repeats the ancestry check before preparing delivery. A GitHub PR that is open for review can satisfy its owner's finish line while dependent work waits for a verified merge.
+
+A saved task still requires an explicit start. A queued task can change its prerequisites until the worker claims it. The claim checks the task version and the current prerequisite states in the same update. Circular waits and incompatible targets roll back the edit.
+
 ## One deliverable
 
-With no route command, or with a route result of zero or one deliverable, the parent stays childless. It owns the candidate, the phases, and the merge attempt.
+When routing produces zero or one deliverable, the parent stays childless. It owns the candidate, the phases, and the merge attempt.
 
 ![Sequence from submit through work, review, acceptance, a merge, and one delivery transaction.](diagrams/childless-sequence.svg)
 
@@ -45,6 +57,9 @@ The candidate is the final worktree commit. A harness can create several commits
 | `VIBEQ_MODE` | Mode recorded on the parent. |
 | `VIBEQ_BRANCH` | Selected local target branch. |
 | `VIBEQ_BASE` | Recorded starting commit for that parent or child. |
+| `VIBEQ_CONFLICT_FIX` | Set to `1` when preparing a private conflict proposal. Return a one-line `VIBEQ_SUMMARY=` explaining what the fix preserves. |
+| `VIBEQ_CONFLICT_PREVIOUS` | Set to `1` when rerunning an earlier request's acceptance check on a combined result. |
+| `VIBEQ_CONFLICT_REVIEW` | Set to `1` during review of a repaired conflict. For this turn, `VIBEQ_BASE` is the latest target and `VIBEQ_COMMIT` is the proposed repair. |
 | `VIBEQ_COMMIT` | Commit supplied for the phase, such as the reviewed candidate or the landing under test. |
 | `VIBEQ_PARENT_ID`, `VIBEQ_PROFILE` | Owning parent and assigned profile for child commands. The full parent prompt, including plan revisions, is available as `VIBEQ_PARENT_PROMPT`. |
 
@@ -54,7 +69,9 @@ The candidate is the final worktree commit. A harness can create several commits
 
 Source: [`diagrams/routing.d2`](diagrams/routing.d2).
 
-An empty `commands.route` marks the parent routed under the default profile and continues with the snapshotted work, review, and acceptance commands.
+A one-time assignment takes precedence over project routing. A named role keeps the request together. With **auto**, the planner selects configured roles and may split the work. VibeQ validates the dependency order before saving a split. See the [custom planner response](delegation.md#assignment-response-for-custom-planners).
+
+Without an override, a design request can select the configured frontend assistant. Other requests use the project router when configured and the default profile otherwise.
 
 The route command runs in the project directory with the parent prompt and recorded base. Print one JSON object. For example, this route makes the UI wait for the API to land.
 
@@ -132,15 +149,21 @@ The worker picks one eligible parent or child merge at a time across all target 
 
 **Prepare.** The worker represents the full change from the recorded base to the reviewed tree as one commit. A candidate with a single parent equal to the recorded base already has this form. When the target advances, the worker cherry-picks the full change onto the expected tip in `.vibeq/worktrees/merge-<id>`. Acceptance evidence records the resulting landing commit.
 
-**Conflicts.** Automatic delivery pauses on a conflict. For tasks using explicit merge approval, any policy other than `rework` needs input with the summary `merge conflict`. Policy `rework` runs `commands.rework` in the merge worktree on the conflicted cherry-pick. A missing rework command needs input with `rework command is not configured`. When you agree on a conflict resolution in the conversation, VibeQ uses the configured repair command or the task’s work assistant. The decision applies to the two revisions discussed. VibeQ checks the result for conflict markers before delivery. A failed rework is retried until `retry_limit` is exhausted, then the summary is `rework exhausted` and the cherry-pick is aborted. A successful rework commits a dirty tree and returns that commit. Its first parent is the expected tip. Acceptance and compare-and-swap then run as usual.
+**Conflicts.** Only files Git reports as unmerged can initiate conflict repair. When the branch already includes an edit, the worker checks the existing result without adding an empty commit. The default `needs_input` starts a discussion. Accepting a `resolve_conflict` plan authorizes a private repair followed by delivery. Existing `rework` configurations can request automatic repairs for manual delivery and Vibe Maxing.
 
-**Acceptance on the landing.** Model review stays bound to the reviewed candidate. If the landing has the same commit ID and acceptance criterion as a passing candidate, the worker records the reused evidence. A different landing commit runs the acceptance command again.
+**Private proposals.** The `propose` policy or an explicit `vibeq propose` requests one isolated draft. VibeQ uses the configured repair command or the assigned work assistant and supplies the current request, earlier overlapping requests it could identify and the latest guidance. A failed attempt goes back to the decision. A reply about this draft requests another version. Accepting `apply_fix` binds the approval to the candidate, target and specific repaired revision. A changed target or revision requires a fresh decision. See [Review conflicts](merges.md).
+
+**Review after a conflict.** VibeQ checks for new conflict markers and verifies that the repair has exactly the expected parent. In Vibes and Vibing, a reviewer inspects the repair in a separate checkout. Project checks include saved acceptance checks from earlier overlapping requests when those can be identified. Private proposals record `conflict_review`, `conflict_check`, `conflict_previous` and, for the final part, applicable `conflict_parent` and `conflict_submitted` checks. Vibe Maxing skips reviews and project checks. Reviewers must leave the checkout clean. Checks can create untracked output but must preserve the tested revision and tracked files.
+
+**Acceptance on the landing.** The original model review stays bound to the reviewed candidate. If the landing has the same commit ID and acceptance criterion as a passing candidate, the worker records the reused evidence. A different landing commit runs the acceptance command again.
 
 **Compare-and-swap.** The worker persists the expected tip and landing commit in an open merge attempt. It checks again for a checkout before the final ref update. A local Git push using an explicit lease and the receiver’s `updateInstead` behavior moves `refs/heads/<branch>` to the landing only if it still points at the expected tip. A rejected update is marked for rebuild before the queue is released, and the next loop prepares a landing whose first parent is the new tip.
 
 **Record.** After the ref moves, one SQLite transaction records the delivery and completes the task (or the subtask). The worktree `work-<id>` and the merge worktree `merge-<id>` are removed. For a parent, completion means the landing is on the branch. For a subtask, the parent completes only when no required subtask remains and the parent check, if any, has passed.
 
 ## After the commit is on the branch
+
+This section covers the default local workflow. Choosing [GitHub delivery](github.md) for a request uses a separate branch and approval for each pull request. That workflow skips the shared target push described here.
 
 `publishDelivery` reads the task's config snapshot.
 

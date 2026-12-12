@@ -32,10 +32,50 @@ type tickMsg struct{}
 type updateNoticeMsg string
 
 type Model struct {
+	limits                   *limitsScreen
+	overlaps                 *overlapBrowser
+	filter                   cardFilter
+	picker                   *filterPicker
+	layout                   browseLayout
+	reader                   *store.Store
+	observedVersion          int64
+	lastBranches             time.Time
+	notice                   queueNotice
+	manager                  *managerState
+	priority                 string
+	detailBaseID             string
+	intake                   *batchEditor
+	batches                  *batchBrowser
+	batchDraft               string
+	pausedBatch              *batchEditor
+	summary                  *summaryView
+	transcript               *discussionView
+	links                    *linkPicker
+	detailPath               []string
+	followWait               bool
+	notifications            *notifyState
+	recap                    *recapState
+	reading                  store.ReadingPosition
+	bots                     *botEditor
+	after                    []string
+	orderPicker              *orderPicker
+	fetchingReview           bool
+	delivery                 string
+	confirmPublication       string
+	publicationReading       *confirmation
+	reviews                  *reviewEditor
+	assign                   string
+	assignments              []suggestion
+	preview                  *preview
+	changes                  []store.Change
+	history                  *historyState
+	board                    []lane
+	inbox                    inboxState
 	queue                    config.QueueSettings
 	frame                    int
 	motion                   bool
 	setup                    *setupEditor
+	needsSetup               bool
 	editPhase                *phaseEditor
 	showTokens               bool
 	tokenOffset              int
@@ -43,6 +83,7 @@ type Model struct {
 	branch                   string
 	branches                 []string
 	activity                 bool
+	timeline                 *timelineState
 	outputID, output         string
 	outputFull, outputFrozen bool
 	outputBack               int
@@ -65,15 +106,21 @@ type Model struct {
 	cursor                   int
 	detail                   bool
 	scroll                   int
-	help                     bool
+	guide                    *guideState
 	flash                    string
 	width                    int
 	height                   int
 }
 
 func New(repo string) Model {
+	return NewWithReader(repo, nil)
+}
+
+// NewWithReader reuses one observation connection for the terminal's
+// lifetime. The caller owns it. Edits always use separate connections.
+func NewWithReader(repo string, reader *store.Store) Model {
 	ti := textinput.New()
-	ti.Placeholder = "Describe a change to land on this branch"
+	ti.Placeholder = "Describe a change you want"
 	ti.Prompt = "> "
 	ti.CharLimit = 4000
 	ti.Width = 72
@@ -84,6 +131,7 @@ func New(repo string) Model {
 	} else if branches, err := gitx.Branches(repo); err == nil && len(branches) > 0 {
 		m.branch = branches[0]
 	}
+	m.reader = reader
 	m.reload()
 	return m
 }
@@ -100,6 +148,26 @@ func (m Model) schedule() tea.Cmd {
 
 func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	switch msg := msg.(type) {
+	case alertTestResult:
+		if s := m.notifications; s != nil && s == msg.editor {
+			s.testing, s.message = false, "Sent a sample. Check this desktop's notifications."
+			if msg.err != nil {
+				s.message = msg.err.Error()
+			}
+		}
+		return m, nil
+	case clientResult:
+		if s := m.bots; s != nil && s == msg.editor {
+			s.message, s.page, s.busy, s.scroll = msg.message, botDetails, false, 0
+			s.verified = msg.verified
+		}
+		return m, nil
+	case refreshedReviewMsg:
+		m.finishReviewRefresh(msg)
+		return m, nil
+	case reviewDeltaMsg:
+		m.finishReviewDelta(msg)
+		return m, nil
 	case catalogMsg:
 		if s := m.setup; s != nil && s == msg.editor {
 			selected := ""
@@ -117,22 +185,52 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.width = msg.Width
 		m.height = msg.Height
+		if m.intake != nil {
+			m.intake.resize(m.width, m.height)
+		}
 		if m.editPhase != nil {
 			m.editPhase.resize(msg.Width, msg.Height)
 		}
 		m.width = max(m.width, 1)
+		if m.picker != nil {
+			m.picker.query.Width = max(1, m.width-7)
+		}
+		if m.guide != nil {
+			m.guide.search.Width = max(1, m.width-7)
+		}
 		m.prompt.Width = max(1, m.width-4)
 		m.revision.Width = max(1, m.width-12)
+		if m.reviews != nil {
+			m.reviews.url.Width = max(1, m.width-8)
+			if m.reviews.revising {
+				m.reviews.url.Width = max(1, m.width-10)
+			}
+		}
+		if m.history != nil {
+			m.history.search.Width = max(1, m.width-8)
+		}
 		return m, nil
 	case updateNoticeMsg:
 		m.updateNotice = string(msg)
 		return m, nil
 	case tickMsg:
-		m.reload()
+		m.readProject(true)
 		m.advanceMeter()
 		return m, m.schedule()
 	case tea.KeyMsg:
 		return m.onKey(msg)
+	}
+	if m.picker != nil {
+		return m.filterInput(msg)
+	}
+	if m.guide != nil {
+		return m.updateGuideSearch(msg)
+	}
+	if m.intake != nil {
+		if m.intake.typing() {
+			return m.intakeInput(msg)
+		}
+		return m, nil
 	}
 	if m.editPhase != nil {
 		return m.editPrompt(msg)
@@ -145,9 +243,19 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 	}
+	if m.reviews != nil && (m.reviews.adding || m.reviews.revising) {
+		var cmd tea.Cmd
+		m.reviews.url, cmd = m.reviews.url.Update(msg)
+		return m, cmd
+	}
 	if m.revisionID != "" {
 		var cmd tea.Cmd
 		m.revision, cmd = m.revision.Update(msg)
+		return m, cmd
+	}
+	if m.history != nil && !m.detail {
+		var cmd tea.Cmd
+		m.history.search, cmd = m.history.search.Update(msg)
 		return m, cmd
 	}
 	if m.focus == focusPrompt && !m.detail {
@@ -159,8 +267,36 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 }
 
 func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	m.clearNotice()
 	if msg.String() == "ctrl+c" {
 		return m, tea.Quit
+	}
+	if m.picker != nil {
+		return m.filterInput(msg)
+	}
+	if m.guide != nil {
+		return m.guideKey(msg)
+	}
+	if m.manager != nil {
+		return m.manageKey(msg.String())
+	}
+	if m.orderPicker != nil {
+		return m.orderKey(msg.String())
+	}
+	if m.intake != nil {
+		return m.intakeKey(msg)
+	}
+	if m.transcript != nil {
+		return m.transcriptKey(msg.String())
+	}
+	if m.bots != nil {
+		return m.botKey(msg.String())
+	}
+	if m.notifications != nil {
+		return m.notifyKey(msg.String())
+	}
+	if m.links != nil {
+		return m.linkKey(msg.String())
 	}
 	if m.editPhase != nil {
 		return m.editPrompt(msg)
@@ -183,7 +319,37 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.detail {
 		return m.onDetailKey(msg)
 	}
+	if m.limits != nil && !m.inbox.open {
+		return m.limitsKey(msg.String())
+	}
+	if m.overlaps != nil {
+		return m.overlapKey(msg.String())
+	}
+	if m.inbox.open {
+		return m.inboxKey(msg.String())
+	}
+	if m.batches != nil {
+		return m.batchBrowserKey(msg.String())
+	}
+	if m.recap != nil {
+		return m.recapKey(msg.String())
+	}
+	if m.history != nil {
+		return m.historyKey(msg)
+	}
+	if msg.String() == "f1" || m.focus == focusList && msg.String() == "?" {
+		cmd := m.openGuide("")
+		return m, cmd
+	}
+	if msg.String() == "ctrl+f" {
+		m.openHistory("", false)
+		return m, textinput.Blink
+	}
 	if m.focus == focusPrompt {
+		if msg.Paste && m.prompt.Value() == "" && strings.ContainsAny(string(msg.Runes), "\n\r") && len(engine.SplitRequests(string(msg.Runes))) > 1 {
+			m.openBatch(string(msg.Runes))
+			return m, nil
+		}
 		if menu := m.slashMenu(); menu != nil && m.handleSuggestion(menu, msg) {
 			return m, nil
 		}
@@ -191,9 +357,20 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "enter":
 			return m.submit()
+		case "ctrl+o":
+			m.pickOrder(false)
+			return m, nil
+		case "ctrl+n":
+			m.openBatch(m.prompt.Value())
+			return m, nil
+		case "ctrl+s":
+			if !strings.HasPrefix(strings.TrimSpace(m.prompt.Value()), "/") {
+				m.submitTask(true)
+			}
+			return m, nil
 		case "tab", "esc":
 			m.focus = focusList
-			m.help = false
+			m.guide = nil
 			m.prompt.Blur()
 			return m, nil
 		case "ctrl+b":
@@ -201,11 +378,47 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		default:
 			var cmd tea.Cmd
+			before := m.prompt.Value()
 			m.prompt, cmd = m.prompt.Update(msg)
+			if strings.HasPrefix(strings.TrimLeft(m.prompt.Value(), " "), "/assign ") && !strings.HasPrefix(strings.TrimLeft(before, " "), "/assign ") {
+				m.loadAssignments()
+			}
 			return m, cmd
 		}
 	}
 	switch msg.String() {
+	case "i":
+		m.openInbox()
+	case "n":
+		m.openRecap()
+	case "z":
+		m.openManager(true)
+	case "w":
+		m.pickOrder(true)
+	case "f":
+		cmd := m.openFilter("")
+		return m, cmd
+	case "b":
+		m.setBoard(m.board == nil)
+	case "B":
+		m.openBatches("")
+	case "esc":
+		if m.filter.active() {
+			m.filter = cardFilter{}
+			m.reload()
+		} else if m.board != nil {
+			m.setBoard(false)
+		}
+	case "left", "h":
+		m.moveLane(-1)
+	case "right", "l":
+		m.moveLane(1)
+	case "home":
+		m.cursor = 0
+	case "end":
+		m.cursor = max(0, len(m.order)-1)
+	case "s":
+		m.startSaved()
 	case "q":
 		return m, tea.Quit
 	case "tab":
@@ -231,14 +444,23 @@ func (m Model) onKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) openDetail() {
+	m.refreshFixes()
 	task := m.selected()
 	if task == nil {
 		return
 	}
+	if !m.detail {
+		m.detailBaseID = task.ID
+	}
 	m.detail = true
+	m.confirmPublication = ""
+	m.reviews = nil
+	m.preview = nil
+	m.summary = nil
 	m.flash = ""
 	m.planChoice = ""
 	m.activity = false
+	m.timeline = nil
 	m.outputFull = false
 	m.outputFrozen = false
 	m.outputBack = 0
@@ -246,11 +468,13 @@ func (m *Model) openDetail() {
 	m.refreshSummary()
 	m.scroll = 0
 	m.childID = ""
-	m.cycleReadyChild(1)
-}
-
-func readyToMerge(sub store.Subtask) bool {
-	return sub.Status == "merge_pending" && !sub.NeedsInput && !sub.Held && !sub.MergeRequested
+	if m.inbox.open {
+		d := m.inbox.selected()
+		m.planChoice = d.RequestID
+		m.childID = d.SubtaskID
+	} else {
+		m.cycleReadyChild(1)
+	}
 }
 
 func (m *Model) cycleReadyChild(dir int) {
@@ -260,7 +484,7 @@ func (m *Model) cycleReadyChild(dir int) {
 	}
 	var ready []string
 	for _, sub := range task.Subtasks {
-		if readyToMerge(sub) {
+		if sub.AwaitingMerge() {
 			ready = append(ready, sub.ID)
 		}
 	}
@@ -276,6 +500,25 @@ func (m *Model) cycleReadyChild(dir int) {
 }
 
 func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	if m.timeline != nil {
+		m.timelineKey(msg.String())
+		return m, nil
+	}
+	if m.confirmPublication != "" {
+		return m.confirmPublishKey(msg.String())
+	}
+	if m.preview != nil {
+		if m.preview.closeOnKey(m.repo, msg.String(), m.height) {
+			m.preview = nil
+		}
+		return m, nil
+	}
+	if m.summary != nil {
+		return m.summaryKeypress(msg)
+	}
+	if m.reviews != nil {
+		return m.reviewKey(msg)
+	}
 	if m.outputFull {
 		switch msg.String() {
 		case "esc", "q", "o":
@@ -317,23 +560,19 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		switch msg.String() {
 		case "esc":
 			m.revisionID = ""
-		case "enter":
+		case "ctrl+o":
+			if strings.HasPrefix(m.revisionID, "follow:") {
+				m.followWait = !m.followWait
+			}
+		case "ctrl+s", "enter":
+			if msg.String() == "ctrl+s" && !strings.HasPrefix(m.revisionID, "follow:") {
+				return m, nil
+			}
 			if feedback := strings.TrimSpace(m.revision.Value()); feedback != "" {
 				if strings.HasPrefix(m.revisionID, "follow:") {
-					task := m.selected()
-					if task == nil || m.revisionID != "follow:"+task.ID {
-						m.revisionID = ""
-						m.flash = "Task selection changed"
-						return m, nil
-					}
-					id, err := engine.Submit(m.repo, task.TargetBranch, feedback+"\nFollow-up to "+task.ID+": "+taskName(task.Prompt), "", task.Mode)
-					if err != nil {
-						m.flash = err.Error()
-						return m, nil
-					}
-					m.revisionID = ""
-					m.flash = "Queued follow-up " + id
-					m.reload()
+					m.submitFollowUp(feedback, msg.String() == "ctrl+s")
+				} else if strings.HasPrefix(m.revisionID, "edit:") {
+					m.sendLocalEdit(feedback)
 				} else {
 					if strings.HasPrefix(m.revisionID, "chat:") {
 						m.saveDiscussion(m.replyTo, feedback)
@@ -350,9 +589,49 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 	switch msg.String() {
+	case "?", "f1":
+		cmd := m.openGuide("")
+		return m, cmd
 	case "esc", "q":
+		if len(m.detailPath) > 0 {
+			m.detailPath = m.detailPath[:len(m.detailPath)-1]
+			m.openDetail()
+			return m, nil
+		}
 		m.detail = false
 		return m, nil
+	case "i":
+		if !m.inbox.open {
+			m.openTaskDecision()
+		}
+	case "z":
+		m.openManager(true)
+	case "w":
+		m.pickOrder(true)
+	case "u":
+		if d := m.inbox.selected(); m.inbox.open && d.Kind == "publish" {
+			m.confirmPublication = d.ID
+			m.publicationReading = &confirmation{}
+			m.flash = ""
+			m.scroll = 0
+		}
+	case "g":
+		if d := m.inbox.selected(); m.inbox.open && d.ReviewURL != "" {
+			cmd := m.fetchReview(d.ParentID, d.ReviewURL)
+			return m, cmd
+		}
+		m.reload()
+	case "s":
+		m.startSaved()
+	case "p":
+		m.editReviews()
+	case "v":
+		if m.selected() != nil {
+			m.summary = &summaryView{}
+			m.flash = ""
+		}
+	case "d":
+		m.openPreview()
 	case "o":
 		m.outputFull = true
 		m.refreshOutput()
@@ -360,14 +639,29 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.activity = !m.activity
 		m.reload()
 		m.scroll = 0
+	case "t":
+		m.openTimeline()
+	case "x":
+		if in, ok := m.question(); ok && in.Conflict != nil && in.AwaitingReply() {
+			m.askForFix(in)
+		}
 	case "f":
 		if task := m.selected(); task != nil {
 			m.revisionID = "follow:" + task.ID
+			m.followWait = task.Status != "complete"
+			m.flash = ""
 			m.revision = textinput.New()
+			m.revision.CharLimit = 4000
 			m.revision.Prompt = "Follow-up> "
 			m.revision.Placeholder = "Describe the next change"
 			m.revision.Width = max(1, m.width-12)
 			return m, m.revision.Focus()
+		}
+	case "R":
+		m.pickLink()
+	case "B":
+		if t := m.selected(); t != nil && t.Batch != nil && m.batches == nil && m.history == nil && m.recap == nil && !m.inbox.open && len(m.detailPath) == 0 {
+			m.openBatches(t.Batch.ID)
 		}
 	case "enter", "c":
 		if in, ok := m.question(); ok {
@@ -375,6 +669,11 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, cmd
 		}
 	case "a", "e":
+		m.refreshFixes()
+		if d, ok := m.editableChange(); msg.String() == "e" && ok {
+			cmd := m.editLocal(d)
+			return m, cmd
+		}
 		if in, ok := m.question(); ok {
 			last := in.LastTurn()
 			if msg.String() == "a" && last.Role == "assistant" && last.Proposal != "" {
@@ -391,6 +690,9 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 	case "tab", "shift+tab":
+		if m.inbox.open {
+			return m, nil
+		}
 		dir := 1
 		if msg.String() == "shift+tab" {
 			dir = -1
@@ -412,6 +714,10 @@ func (m Model) onDetailKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "m":
 		m.requestMerge()
 	case "r":
+		if d := m.inbox.selected(); m.inbox.open && d.Action == "verify" {
+			m.queuePublication(d)
+			return m, nil
+		}
 		if in, ok := m.question(); ok && in.LastTurn().Role == "notice" && in.Phase != "plan" && in.BlockedTransition != "rework_plan" {
 			m.retryQuestion(in)
 		}
@@ -455,23 +761,59 @@ func (m Model) submit() (tea.Model, tea.Cmd) {
 		m.prompt.SetValue("")
 		return m, nil
 	}
+	m.submitTask(false)
+	return m, nil
+}
+
+func (m *Model) submitTask(later bool) {
+	text := strings.TrimSpace(m.prompt.Value())
+	if text == "" {
+		m.flash = "Describe the change to save first"
+		return
+	}
 	if config.NeedsSetup(m.repo) {
 		m.OpenSetup()
 		if m.setup != nil {
 			m.setup.message = "Save your assistant settings, then submit your task."
 		}
-		return m, nil
+		return
 	}
-	id, err := engine.Submit(m.repo, m.branch, text, m.check, m.mode)
+	id, err := engine.SubmitRequest(m.repo, engine.Request{Priority: m.priority, Branch: m.branch, Prompt: text, Check: m.check, Mode: m.mode, Backlog: later, Assign: m.assign, Delivery: m.delivery, After: m.after})
 	if err != nil {
 		m.flash = err.Error()
-		return m, nil
+		return
 	}
 	m.prompt.SetValue("")
 	m.check = ""
-	m.flash = "queued " + id
+	m.priority = ""
+	m.assign = ""
+	m.after = nil
+	m.delivery = ""
+	m.flash = "Request queued · " + taskName(text)
+	if later {
+		m.flash = "Saved to Backlog · Tab to view · s to start"
+		m.rememberNotice(id, "save")
+	} else {
+		m.rememberNotice(id, "start")
+	}
 	m.reload()
-	return m, nil
+	if idx := slices.Index(m.order, id); idx >= 0 {
+		m.cursor = idx
+	}
+}
+
+func (m *Model) startSaved() {
+	t := m.selected()
+	if t == nil || t.Status != "backlog" {
+		return
+	}
+	if err := m.applyQueueChange(t.Parent, store.QueueChange{Action: "start"}); err != nil {
+		m.flash = err.Error()
+		return
+	}
+	m.flash = "Queued · " + taskName(t.Prompt)
+	m.rememberNotice(t.ID, "start")
+	m.reload()
 }
 
 func (m *Model) applySlash(text string) {
@@ -481,6 +823,61 @@ func (m *Model) applySlash(text string) {
 		arg = strings.TrimSpace(fields[1])
 	}
 	switch fields[0] {
+	case "/manage":
+		m.openManager(false)
+	case "/priority":
+		p, err := store.Priority(arg)
+		if err != nil {
+			m.flash = err.Error()
+			break
+		}
+		m.priority = p
+		if p == "normal" {
+			m.priority = ""
+		}
+		m.flash = "Next request · " + p + " priority"
+	case "/batch":
+		m.openBatch(arg)
+	case "/batches":
+		m.openBatches(arg)
+	case "/deliver":
+		m.chooseDelivery(arg)
+	case "/after":
+		m.pickOrder(false)
+	case "/assign":
+		m.assign = arg
+		m.flash = "Next task · " + arg
+		if arg == "project" {
+			m.assign = ""
+		}
+		if arg == "auto" {
+			m.flash = "VibeQ will assign the next task. Choose Vibes to review the plan first."
+		}
+	case "/prs":
+		m.openHistory(arg, true)
+	case "/history":
+		m.openHistory(arg, false)
+	case "/discussion":
+		m.findTranscript(arg)
+	case "/recap":
+		m.openRecap()
+	case "/notify":
+		m.openNotifications()
+	case "/limits":
+		m.openLimits()
+	case "/filter":
+		m.openFilter(arg)
+	case "/board":
+		m.setBoard(true)
+	case "/list":
+		m.setBoard(false)
+	case "/inbox":
+		m.openInbox()
+	case "/overlaps":
+		m.openOverlaps()
+	case "/queue":
+		m.openInbox()
+		m.inbox.queue, m.inbox.cursor = m.snap.DeliveryQueue(), 0
 	case "/parallel":
 		n, err := strconv.Atoi(arg)
 		if err != nil || n < 1 {
@@ -493,6 +890,20 @@ func (m *Model) applySlash(text string) {
 		}
 		m.queue.ParallelTasks = n
 		m.flash = fmt.Sprintf("Parallel task limit set to %d · merges run one at a time", n)
+	case "/conflicts":
+		policy := arg
+		if policy == "ask" {
+			policy = "needs_input"
+		}
+		if err := config.SaveConflicts(m.repo, policy); err != nil {
+			m.flash = err.Error()
+			return
+		}
+		m.queue.ConflictPolicy = policy
+		m.flash = "New local conflicts · Ask me how to resolve them"
+		if policy == "propose" {
+			m.flash = "New local conflicts · Propose a fix for my approval"
+		}
 	case "/merge":
 		if arg != "auto" && arg != "manual" {
 			m.flash = "Choose auto or manual merge approval"
@@ -525,8 +936,10 @@ func (m *Model) applySlash(text string) {
 		m.tokenOffset = 0
 	case "/setup":
 		m.OpenSetup()
+	case "/bots":
+		m.openBots()
 	case "/help", "/h":
-		m.help = !m.help
+		m.openGuide(arg)
 	case "/mode":
 		mode, err := config.ParseMode(arg)
 		if err != nil {
@@ -555,30 +968,45 @@ func (m *Model) applySlash(text string) {
 		}
 		m.flash = "acceptance check set"
 	case "/quit", "/q":
-		m.help = false
+		m.guide = nil
 	default:
 		m.flash = "unknown command " + fields[0]
 	}
 }
 
 func (m *Model) requestMerge() {
+	if d := m.inbox.selected(); m.inbox.open && d.Action == "merge_github" {
+		m.editReviews()
+		if r := m.reviews; r != nil && r.canMerge() {
+			r.viewing = true
+			r.confirm = "merge"
+		}
+		return
+	}
+	if m.inbox.open && m.inbox.selected().Kind != "merge" {
+		return
+	}
+	if _, open := m.question(); open && m.detail {
+		m.flash = "Open Needs me to choose a specific merge"
+		return
+	}
 	task := m.selected()
 	if task == nil {
 		m.flash = "no task selected"
 		return
 	}
-	id, label := task.ID, task.ID
+	id, label := task.ID, taskName(task.Prompt)
 	if len(task.Subtasks) > 0 {
 		if !m.detail {
 			m.openDetail()
 			return
 		}
 		sub := m.selectedChild(task)
-		if sub == nil || !readyToMerge(*sub) {
+		if sub == nil || !sub.AwaitingMerge() {
 			m.flash = "Select a ready subtask with tab"
 			return
 		}
-		id, label = sub.ID, sub.Key
+		id, label = sub.ID, oneLine(outputText(sub.Key))+" · "+label
 	}
 	st, err := store.Open(m.repo)
 	if err != nil {
@@ -586,11 +1014,20 @@ func (m *Model) requestMerge() {
 		return
 	}
 	defer st.Close()
-	if err := st.RequestMerge(id); err != nil {
+	idx := slices.IndexFunc(m.inbox.items, func(d store.Decision) bool {
+		return d.Kind == "merge" && d.ParentID == task.ID && (d.SubtaskID == id || d.SubtaskID == "" && id == task.ID)
+	})
+	if idx == -1 {
+		m.flash = "This task is not waiting for merge approval"
+		return
+	}
+	if err := st.ApproveMerge(m.inbox.items[idx]); err != nil {
+		m.reload()
 		m.flash = err.Error()
 		return
 	}
-	m.flash = "merge requested for " + label
+	m.flash = "Local merge requested · " + label
+	m.rememberNotice(id, "merge")
 	m.reload()
 }
 
@@ -654,36 +1091,82 @@ func (m *Model) move(d int) {
 }
 
 func (m *Model) reload() {
+	m.readProject(false)
+}
+
+func (m *Model) refreshFixes() {
+	if engine.RefreshFixTargets(m.repo, m.snap) {
+		m.refreshInbox()
+	}
+}
+
+func (m *Model) readProject(poll bool) {
+	if m.notifications != nil {
+		m.notifications.update(m.repo)
+	}
+	if s := m.bots; s != nil && s.page == botDetails {
+		s.status = s.p.ListenerStatus(m.repo)
+	}
 	if settings, err := config.ReadQueue(m.repo); err == nil {
 		m.queue = settings
+		if m.limits != nil {
+			m.limits.loadSettings(m.queue)
+		}
 	}
 	prev := ""
 	if m.cursor >= 0 && m.cursor < len(m.order) {
 		prev = m.order[m.cursor]
 	}
-	st, err := store.Open(m.repo)
-	if err != nil {
-		m.flash = err.Error()
-		return
+	checkBranches := !poll || time.Since(m.lastBranches) > 4*time.Second
+	if checkBranches {
+		if len(m.snap.Tasks) == 0 {
+			m.needsSetup = config.NeedsSetup(m.repo)
+		}
+		if branches, err := gitx.Branches(m.repo); err == nil {
+			m.branches = branches
+			m.lastBranches = time.Now()
+		}
 	}
-	defer st.Close()
+	st := m.reader
+	var version int64
+	if st == nil {
+		var err error
+		st, err = store.Open(m.repo)
+		if err != nil {
+			m.flash = err.Error()
+			return
+		}
+		defer st.Close()
+	} else {
+		// Read the counter first. A write during the snapshot must cause
+		// another read on the next tick. Output files can grow independently.
+		var err error
+		version, err = st.DataVersion()
+		if err == nil && poll && version != 0 && version == m.observedVersion {
+			if checkBranches {
+				m.refreshFixes()
+			}
+			m.refreshOutput()
+			return
+		}
+	}
 	snap, err := st.Snapshot()
 	if err != nil {
 		m.flash = err.Error()
 		return
 	}
 	m.snap = snap
-	if branches, err := gitx.Branches(m.repo); err == nil {
-		m.branches = branches
+	engine.RefreshFixTargets(m.repo, m.snap)
+	if m.limits != nil {
+		m.limits.update(m.snap, m.queue)
 	}
-	m.order = orderIDs(m.branch, snap.Tasks)
-	m.cursor = 0
-	for i, id := range m.order {
-		if id == prev {
-			m.cursor = i
-			break
-		}
+	m.observedVersion = version
+	m.refreshedQueue()
+	if reading, err := st.ReadingPosition(); err == nil {
+		m.reading = reading
 	}
+	m.refreshInbox()
+	m.arrangeCards(prev)
 	if t := m.selected(); t != nil && m.detail && m.activity {
 		m.pastDiscussions, err = st.PastDiscussions(t.ID)
 		if err != nil {
@@ -695,10 +1178,25 @@ func (m *Model) reload() {
 }
 
 func (m Model) selected() *store.Task {
-	if m.cursor < 0 || m.cursor >= len(m.order) {
+	var id string
+	if m.detail && !m.inbox.open && len(m.detailPath) > 0 {
+		id = m.detailPath[len(m.detailPath)-1]
+	} else if m.history != nil {
+		id = m.history.selectedID()
+	} else if m.inbox.open {
+		id = m.inbox.selected().ParentID
+	} else if m.batches != nil {
+		id = m.batches.selected
+	} else if m.recap != nil {
+		id = m.recap.selected().ID
+	} else if m.detail && m.detailBaseID != "" {
+		id = m.detailBaseID
+	} else if m.cursor >= 0 && m.cursor < len(m.order) {
+		id = m.order[m.cursor]
+	}
+	if id == "" {
 		return nil
 	}
-	id := m.order[m.cursor]
 	for i := range m.snap.Tasks {
 		if m.snap.Tasks[i].ID == id {
 			return &m.snap.Tasks[i]
@@ -707,16 +1205,46 @@ func (m Model) selected() *store.Task {
 	return nil
 }
 
-func (m Model) taskByID(id string) (store.Task, bool) {
-	for _, task := range m.snap.Tasks {
-		if task.ID == id {
-			return task, true
-		}
-	}
-	return store.Task{}, false
-}
-
 func (m Model) View() string {
+	if m.overlaps != nil {
+		return m.overlaps.view(m.width, m.height)
+	}
+	if m.picker != nil {
+		return m.picker.view(m.width, m.height)
+	}
+	if m.guide != nil {
+		return m.guide.view(m.width, m.height)
+	}
+	if m.manager != nil {
+		return m.manageView()
+	}
+	if m.orderPicker != nil {
+		return m.orderPicker.view(m.width, m.height)
+	}
+	if m.intake != nil {
+		return m.intake.view(m.width, m.height)
+	}
+	if m.batches != nil && !m.detail && !m.inbox.open {
+		return m.batchesView()
+	}
+	if m.limits != nil && !m.detail && !m.inbox.open {
+		return m.limits.view(m.width, m.height, m.queue.ParallelTasks)
+	}
+	if m.detail && m.summary != nil && m.preview == nil && m.selected() != nil {
+		return m.quickReview()
+	}
+	if m.transcript != nil {
+		return m.transcript.view(m.width, m.height)
+	}
+	if m.links != nil {
+		return m.links.view(m.width, m.height)
+	}
+	if m.notifications != nil {
+		return m.notifications.view(m.width, m.height)
+	}
+	if m.bots != nil {
+		return m.bots.view(m.repo, m.width, m.height)
+	}
 	if m.editPhase != nil {
 		return m.editPhase.view(m.width)
 	}
@@ -726,10 +1254,33 @@ func (m Model) View() string {
 	if m.setup != nil {
 		return m.setup.view(m.width, m.height)
 	}
+	if m.recap != nil && !m.detail && !m.inbox.open {
+		return m.recapView()
+	}
 	width := m.width
 	header := m.header(width)
-	if !m.detail && !m.help && m.slashMenu() == nil && m.height >= 8 {
-		header += "\n" + mutedStyle.Render(m.tokenLine(width))
+	if !m.detail && m.slashMenu() == nil && m.height >= 8 {
+		if m.history != nil && m.history.prsOnly {
+			header += "\n" + titleStyle.Render(trunc(fmt.Sprintf("Pull requests · %d links · All branches", len(m.history.results)), width))
+		} else if m.history != nil {
+			header += "\n" + titleStyle.Render(trunc(m.history.heading(width), width))
+		} else if m.inbox.open {
+			header += "\n" + titleStyle.Render(trunc(m.inboxHeading(), width))
+		} else if m.filter.active() {
+			view := "List"
+			if m.board != nil {
+				view = "Board"
+			}
+			label := fmt.Sprintf("%s · %d of %d · Filter · %s", view, len(m.order), m.layout.total, m.filter.label())
+			if width < 40 {
+				label = fmt.Sprintf("Filter · %d/%d · %s", len(m.order), m.layout.total, m.filter.label())
+			}
+			header += "\n" + pendStyle.Render(trunc(label, width))
+		} else if m.board != nil {
+			header += "\n" + titleStyle.Render(trunc(fmt.Sprintf("Board · %d tasks · All branches", len(m.order)), width))
+		} else if len(m.snap.Tasks) > 0 {
+			header += "\n" + mutedStyle.Render(m.tokenLine(width))
+		}
 	}
 	if m.updateNotice != "" {
 		header += "\n" + titleStyle.Render(trunc(m.updateNotice, width))
@@ -738,13 +1289,31 @@ func (m Model) View() string {
 		header += "\n" + warnStyle.Render(trunc(oneLine(m.flash), width))
 	}
 	entry := m.prompt.View()
-	if m.focus == focusList && !m.detail && !m.help {
-		if in, ok := m.question(); ok {
-			ask := plainQuestion(in)
-			if last := in.LastTurn(); last.Role == "assistant" {
-				ask = last.Message
+	if m.history != nil {
+		entry = m.history.search.View()
+	} else if m.inbox.open {
+		entry = ""
+		if d := m.inbox.selected(); d.Action == "propose_fix" {
+			entry = warnStyle.Render(trunc(oneLine(outputText(d.Message)), width))
+		} else if d.Proposal != "" {
+			entry = warnStyle.Render(trunc("Proposed · "+oneLine(outputText(d.Proposal)), width))
+		} else if d.Message != "" && m.inbox.queue != nil {
+			entry = mutedStyle.Render(trunc(oneLine(outputText(d.Message)), width))
+		} else if text := d.Consequence(); text != "" {
+			entry = mutedStyle.Render(trunc(oneLine(outputText(text)), width))
+		}
+	} else if m.focus == focusList && !m.detail {
+		entry = ""
+		if draft := m.prompt.Value(); strings.TrimSpace(draft) != "" {
+			entry = pendStyle.Render(trunc("Draft · "+oneLine(outputText(draft)), width))
+		} else if in, ok := m.question(); ok {
+			if in.LastTurn().Role == "user" {
+				entry = mutedStyle.Render(trunc("Waiting for your assistant to reply…", width))
+			} else {
+				entry = warnStyle.Render(trunc("Your input · "+oneLine(outputText(in.Question())), width))
 			}
-			entry = warnStyle.Render(trunc("Your input · "+oneLine(outputText(ask)), width))
+		} else if t := m.selected(); t != nil {
+			entry = selectedContext(t, width)
 		}
 	}
 	if m.detail {
@@ -753,10 +1322,18 @@ func (m Model) View() string {
 	if m.revisionID != "" {
 		entry = m.revision.View()
 	}
+	keys := m.footer()
+	if m.detail && entry == "" && m.height >= 5 {
+		var extra string
+		extra, keys = detailHints(keys, width)
+		entry = mutedStyle.Render(extra)
+	} else if m.detail || m.inbox.open || m.history != nil {
+		keys = shortcutHint(keys, width)
+	}
 	footer := []string{
 		ruleStyle.Render(strings.Repeat("─", width)),
-		entry,
-		mutedStyle.Render(trunc(m.footer(), width)),
+		trunc(entry, width),
+		mutedStyle.Render(trunc(keys, width)),
 	}
 	// Reserve a visible task row even when a resize leaves little room for chrome.
 	headLines := strings.Split(header, "\n")
@@ -769,19 +1346,32 @@ func (m Model) View() string {
 		menuLines = menu.lines(width, min(limit, 6))
 		limit -= len(menuLines)
 		if len(footer) > 0 {
-			footer[len(footer)-1] = mutedStyle.Render(trunc("↑↓ select · Tab complete · Enter choose · Esc cancel", width))
+			footer[len(footer)-1] = mutedStyle.Render(shortcuts(width, "↑↓ select", "Enter choose", "Esc cancel", "Tab complete"))
 		}
 	}
 	var body string
 	switch {
 	case limit == 0:
-	case m.help:
-		lines := strings.Split(strings.TrimSuffix(m.helpView(width), "\n"), "\n")
-		body = strings.Join(lines[:min(limit, len(lines))], "\n")
+	case m.detail && m.timeline != nil:
+		body = m.timeline.view(width, limit)
+	case m.detail && m.preview != nil:
+		body = m.preview.view(width, limit)
+	case m.detail && m.reviews != nil:
+		body = m.reviews.view(width, limit)
+	case m.detail && m.confirmPublication != "":
+		body = m.publishView(width, limit)
 	case m.detail && m.outputFull:
 		body = m.outputView(width, limit)
 	case m.detail:
 		body = m.detailView(width, limit)
+	case m.history != nil:
+		body = m.history.view(width, limit)
+	case m.inbox.open:
+		body = m.inboxView(width, limit)
+	case m.filter.active() && len(m.order) == 0:
+		body = mutedStyle.Render(trunc("No matching cards. Press f to adjust or Esc to clear the filter.", width))
+	case m.board != nil:
+		body = m.boardView(width, limit)
 	default:
 		body = m.listView(width, limit)
 	}
@@ -802,7 +1392,13 @@ func (m Model) header(width int) string {
 		branch, mode = task.TargetBranch, task.Mode
 	}
 	context := name + " · " + branch + " · " + config.ModeLabel(mode)
-	browsing := !m.detail && !m.help && m.slashMenu() == nil
+	if !m.detail && !m.inbox.open && len(m.inbox.items) > 0 {
+		context += " · " + m.inboxHeading()
+	}
+	if !m.detail && !m.inbox.open && m.history == nil && m.reading.Latest > m.reading.Seen {
+		context += " · New /recap"
+	}
+	browsing := !m.detail && m.slashMenu() == nil
 	expanded := width >= 58 && m.height >= 18 && browsing
 	frame := 0
 	if browsing {
@@ -811,72 +1407,107 @@ func (m Model) header(width int) string {
 	return masthead(context, width, expanded, frame)
 }
 
-func (m Model) listView(width, limit int) string {
-	if len(m.snap.Tasks) == 0 {
-		return mutedStyle.Render(trunc("No tasks yet. Use /setup to choose assistants, or enter a task.", width))
-	}
-	var lines []string
-	selectedLine := 0
-	index := 0
-	for _, branch := range branchOrder(m.branch, m.snap.Tasks) {
-		groups := groupBranch(branch, m.snap.Tasks)
-		if len(groups) == 0 {
-			continue
-		}
-		lines = append(lines, titleStyle.Render(trunc(branch, width)))
-		for _, g := range groups {
-			for _, task := range g.tasks {
-				key := groupKey(task)
-				mark := taskMark(key)
-				name := trunc(taskName(task.Prompt), width/2)
-				line := "    " + colorStatus(key).Render(mark) + " " + name
-				meta := statusLabel(key)
-				if d := age(task); d != "" {
-					meta += "  " + d
-				}
-				if full, ok := m.taskByID(task.ID); ok {
-					if tok := tokensOf(full); tok > 0 {
-						meta += fmt.Sprintf("  %d tok", tok)
-					}
-				}
-				gap := width - lipgloss.Width(line) - lipgloss.Width(meta) - 2
-				if gap < 1 {
-					gap = 1
-				}
-				row := line + strings.Repeat(" ", gap) + mutedStyle.Render(meta)
-				if index == m.cursor {
-					selectedLine = len(lines)
-					if m.focus == focusList {
-						row = selStyle.Render(fit("> "+mark+" "+name+"  "+meta, width))
-					}
-				}
-				lines = append(lines, trunc(row, width))
-				if task.NeedsInput {
-					for _, in := range inputsFor(m.snap, task.ID) {
-						lines = append(lines, badStyle.Render(trunc("      "+oneLine(in.Summary), width)))
-					}
-				}
-				index++
-			}
-		}
-	}
-	start := max(0, selectedLine-limit+1)
-	return strings.Join(lines[start:min(start+limit, len(lines))], "\n")
-}
-
 func (m Model) detailView(width, limit int) string {
 	full := m.selected()
 	if full == nil {
 		return mutedStyle.Render("No task selected.")
 	}
 	var lines []string
-	lines = append(lines, titleStyle.Render(taskName(full.Prompt)), colorStatus(groupKey(full.Parent)).Render(statusLabel(groupKey(full.Parent))+" · "+full.TargetBranch), "")
+	by := full.Assignee()
+	if full.Requester != "" {
+		by = full.Requester + " → " + by
+	}
+	detailStatus := statusLabel(groupKey(full.Parent))
+	if full.WaitingForAssistant || full.Hosted() || full.Call != nil && full.Call.Waiting() {
+		detailStatus = full.Progress()
+	}
+	if full.Manageable() && full.Priority != "normal" && full.Priority != "" {
+		detailStatus += " · " + full.Priority + " priority"
+	}
+	lines = append(lines, titleStyle.Render(taskName(full.Prompt)), colorStatus(groupKey(full.Parent)).Render(oneLine(outputText(detailStatus+" · "+full.TargetBranch)))+" · "+oneLine(outputText(by)), "")
+	if c := full.Call; c != nil {
+		lines[len(lines)-1] = pendStyle.Render(limitName(c.Name) + " · " + stepLabel(c.Step) + " · " + callTime(*c, time.Now()) + " · /limits")
+	}
+	if b := full.Batch; b != nil && b.Success != "" {
+		lines = append(lines, pendStyle.Render(trunc("Goal · "+oneLine(outputText(b.Success)), width)))
+	}
+	for _, prereq := range full.Prerequisites {
+		label := "Waiting for "
+		if prereq.Status == "complete" {
+			label = "✓ Merged · "
+		}
+		if prereq.Status == "backlog" {
+			label = "Start in Backlog · "
+		}
+		if prereq.Status == "paused" {
+			label = "Resume in /manage · "
+		}
+		if prereq.NeedsInput {
+			label = "Needs input · "
+		}
+		lines = append(lines, pendStyle.Render(trunc(label+oneLine(outputText(prereq.Title)), width)))
+	}
 	question, open := m.question()
+	if full.Hosted() {
+		lines = append(lines, m.deliveryLines(*full, width)...)
+	}
+	if m.inbox.open && m.inbox.selected().Kind == "merge" {
+		d := m.inbox.selected()
+		msg := "Merge into " + d.Branch
+		if d.SubtaskKey != "" {
+			msg = "Merge " + d.SubtaskKey + " into " + d.Branch
+		}
+		lines = append(lines, pendStyle.Render(oneLine(outputText(msg))), "")
+	}
 	if open {
 		lines = append(lines, m.questionLines(question, width)...)
 		lines = append(lines, "")
 	}
+	if m.inbox.open {
+		d := m.inbox.selected()
+		if d.Kind == "watch" {
+			lines = append(lines, pendStyle.Render(trunc(oneLine(outputText(d.Message)), width)))
+		}
+		for _, text := range []string{d.Consequence(), d.Impact()} {
+			if text != "" {
+				lines = append(lines, mutedStyle.Render(trunc(oneLine(outputText(text)), width)))
+			}
+		}
+	}
+	if note := m.revisionNotice(*full); note != "" {
+		lines = append(lines, warnStyle.Render(note))
+	}
 	lines = append(lines, strings.Split(lipgloss.NewStyle().Width(width).Render(m.changeSummary), "\n")...)
+	for _, pr := range full.Reviews {
+		if m.inbox.open && m.inbox.selected().Project != "" && pr.URL != m.inbox.selected().ReviewURL {
+			continue
+		}
+		line := "PR · reported " + pr.State + " · " + pr.URL
+		if pr.GitHub != nil || pr.SyncError != "" || pr.ManagedID != "" {
+			line = pr.SearchText()
+		}
+		lines = append(lines, mutedStyle.Render(oneLine(outputText(line))))
+	}
+	if summary := m.reviewScope(*full).CheckSummary(); summary != "" {
+		lines = append(lines, summary+mutedStyle.Render("  v review"))
+		if note := m.reviewScope(*full).CheckLimit(); note != "" {
+			lines = append(lines, strings.Split(ansi.Hardwrap(ansi.Wordwrap(warnStyle.Render(note), width, ""), width, true), "\n")...)
+		}
+	}
+	if len(full.Related) > 0 && !m.inbox.open {
+		name := full.Related[0].Label() + " · " + oneLine(outputText(full.Related[0].Title))
+		if len(full.Related) > 1 {
+			name = fmt.Sprintf("%d related requests", len(full.Related))
+		}
+		lines = append(lines, pendStyle.Render("R open · "+name))
+	}
+	if b := full.Batch; b != nil && !m.inbox.open {
+		shortcut := ""
+		if m.batches == nil && m.history == nil && m.recap == nil && len(m.detailPath) == 0 {
+			shortcut = " · B open batch"
+		}
+		lines = append(lines, mutedStyle.Render(fmt.Sprintf("Batch %s · %d of %d%s", b.ID, b.Position, b.Size, shortcut)))
+	}
 	lines = append(lines, "")
 	for _, in := range inputsFor(m.snap, full.ID) {
 		if action := in.WorkerActivity(); action != "" {
@@ -975,39 +1606,6 @@ func (m Model) detailView(width, limit int) string {
 	return strings.Join(visible, "\n")
 }
 
-func (m Model) helpView(width int) string {
-	text := []string{
-		" /                 browse commands · ↑↓ select · Tab complete · Enter choose",
-		" o                 expand live output in task details",
-		" /parallel         choose how many tasks can work at once",
-		" /merge            choose automatic or manual merge approval",
-		" /prompts          customize instructions for a phase",
-		" /tokens           see all project token totals by model",
-		" /motion           turn the activity animation on or off",
-		" /setup            choose your assistants, models, and effort",
-		" /mode             choose Vibes, Vibing, or Vibe Maxing",
-		" /branch <name>    target branch for the next prompt",
-		" /check <command>  acceptance command for the next prompt",
-		" /check            clear the acceptance override",
-		" tab               switch focus or select the next ready subtask in detail",
-		" enter             submit a prompt, or open a task",
-		" m                 request merge",
-		" Enter             reply to the selected question in task details",
-		" a                 accept the proposed next step",
-		" r                 retry the selected task from the list",
-		" q                 quit the TUI; the worker keeps running",
-		"",
-		" Work runs the command in .vibeq/config.json. Acceptance checks are",
-		" deterministic commands and run again on the landing commit.",
-	}
-	var b strings.Builder
-	for _, line := range text {
-		b.WriteString(trunc(line, width))
-		b.WriteString("\n")
-	}
-	return b.String()
-}
-
 func (m Model) footer() string {
 	check := "check: config"
 	if m.check != "" {
@@ -1019,23 +1617,68 @@ func (m Model) footer() string {
 	}
 	if m.detail {
 		focus = "detail"
+		if m.timeline != nil {
+			if m.timeline.questionRef() > 0 {
+				return "Enter discussion · ↑↓ browse · Tab highlights/all steps · Esc back"
+			}
+			return "↑↓ browse · Tab highlights/all steps · g latest · Esc back"
+		}
+		if m.confirmPublication != "" {
+			return "Enter publish on GitHub · ↑↓ scroll · Esc cancel"
+		}
+		if m.preview != nil {
+			if len(m.preview.changes) > 1 {
+				return "↑↓ scroll · Tab next change · Esc back"
+			}
+			return "↑↓ scroll · PgUp/PgDn page · Esc back"
+		}
+		if m.reviews != nil {
+			return m.reviews.footer()
+		}
 		if m.outputFull {
 			return "↑↓ scroll · Space follow latest · Esc back to task"
 		}
 		if m.revisionID != "" {
 			if strings.HasPrefix(m.revisionID, "follow:") {
-				return "Enter submit follow-up · Esc cancel"
+				return m.followHint()
+			}
+			if strings.HasPrefix(m.revisionID, "edit:") {
+				return "Enter request changes · Merge waits for your approval · Esc cancel"
 			}
 			if strings.HasPrefix(m.revisionID, "chat:") {
+				if m.replyTo.BlockedTransition == "conflict_fix" {
+					return "Enter request a revised fix · Esc cancel"
+				}
 				return "Enter send message · Esc cancel"
 			}
 			return "Enter send revision · Esc cancel"
+		}
+		if t := m.selected(); t != nil && t.Status == "backlog" {
+			return "s start task · z manage · w start after · p PRs · Esc back"
+		} else if t != nil && t.Status == "paused" {
+			return "z manage or resume · w start after · t timeline · Esc back"
+		} else if t != nil && t.Status == "cancelled" {
+			return "z restore · t timeline · Esc back"
+		} else if t != nil && t.Status == "queued" && !t.NeedsInput && !t.Routed {
+			return "z manage · w start after · t timeline · Esc back"
 		}
 		if in, ok := m.question(); ok {
 			hint := "Enter reply"
 			last := in.LastTurn()
 			if last.Role == "user" {
 				hint = "Waiting for your assistant"
+			}
+			if c := in.Conflict; c != nil && last.Role != "user" {
+				if in.FixNotice != "" {
+					return "x update fix · Enter describe changes · d compare old fix · Esc back"
+				}
+				if c.Resolution != "" {
+					return "d compare · a approve fix · Enter request changes · l details · Esc back"
+				}
+				if in.BlockedTransition == "conflict_fix" {
+					return "Enter describe fix · x try again · d compare · l details · Esc back"
+				}
+				hint += " · x propose a fix"
 			}
 			if in.Phase == "plan" || in.BlockedTransition == "rework_plan" {
 				if last.Role == "" || last.Role == "notice" || last.Proposal != "" {
@@ -1056,86 +1699,102 @@ func (m Model) footer() string {
 			if len(m.openQuestions()) > 1 {
 				hint += " · Tab next question"
 			}
-			return hint + " · l details · Esc list"
+			if len(m.changes) > 0 {
+				hint += " · d changes"
+			}
+			return hint + " · l details · Esc back"
+		}
+		if m.inbox.open && m.inbox.selected().Kind == "watch" {
+			hint := "t timeline · l activity · o output · Esc queue"
+			if m.inbox.selected().ReviewURL != "" {
+				hint = "p PRs · " + hint
+			}
+			if len(m.changes) > 0 {
+				hint = "d changes · " + hint
+			}
+			return hint
+		}
+		if m.inbox.open && m.inbox.selected().Project != "" {
+			return m.publicationFooter()
+		}
+		if m.inbox.open {
+			return "m approve merge · e revise · v review · d changes · p PRs · o output · Esc inbox"
+		}
+		if task := m.selected(); task != nil && task.Hosted() {
+			return "i decisions · p PRs · d changes · t timeline · o output · l activity · Esc back"
 		}
 		if task := m.selected(); task != nil && len(task.Subtasks) > 0 {
-			if sub := m.selectedChild(task); sub != nil && readyToMerge(*sub) {
-				return "m merge " + sub.Key + " · tab next ready subtask · o output · l activity · f follow-up · esc list"
+			if sub := m.selectedChild(task); sub != nil && sub.AwaitingMerge() {
+				return "m merge " + sub.Key + " · e revise · d changes · tab next ready subtask · Esc back"
 			}
-			return "o output · f follow-up · l activity · tab select ready subtask · esc list"
+			return "d changes · p PRs · o output · f follow-up · l activity · tab select subtask · Esc back"
 		}
 		if task := m.selected(); task != nil && task.Status == "merge_pending" && !task.MergeRequested {
-			return "m request merge · o output · l activity · f follow-up · esc list"
+			return "m request merge · e revise · d changes · p PRs · o output · f follow-up · Esc"
 		}
-		return "o output · f follow-up · l activity · ↑↓ scroll · esc list"
+		if len(m.changes) > 0 {
+			return "d changes · p PRs · t timeline · o output · f follow-up · l activity · Esc back"
+		}
+		return "p PRs · t timeline · o output · f follow-up · l activity · ↑↓ scroll · Esc back"
+	}
+	if m.history != nil {
+		if m.history.prsOnly {
+			return "↑↓ select · Enter open · Ctrl+G fetch GitHub · Ctrl+R reload · Esc back"
+		}
+		if m.history.questionRef() > 0 {
+			return "Ctrl+T discussion · Tab filter · ↑↓ select · Enter task · Ctrl+R refresh · Esc"
+		}
+		return "Tab filter · ↑↓ select · Enter open · Ctrl+R refresh · Esc back"
+	}
+	if m.inbox.open {
+		tab := "Tab merge queue"
+		if m.inbox.queue != nil {
+			tab = "o shared files · Tab Needs me"
+		}
+		if m.width < 66 {
+			tab = "Tab queue"
+			if m.inbox.queue != nil {
+				tab = "Tab inbox · o overlaps"
+			}
+			if m.inbox.length() == 0 {
+				return tab + " · g refresh · Esc back"
+			}
+			return "Enter open · " + tab + " · ↑↓ move · Esc back"
+		}
+		if m.inbox.length() == 0 {
+			return tab + " · Esc back · g refresh"
+		}
+		return "Enter review · ↑↓ select · " + tab + " · Esc back"
 	}
 	if focus == "list" {
-		return "Enter open · ↑↓ select · Tab prompt"
+		return m.browseKeys()
+	}
+	if m.assign != "" || m.priority != "" || m.delivery != "" || len(m.after) > 0 {
+		hint := "Next"
+		if m.priority != "" {
+			hint += " · " + m.priority + " priority"
+		}
+		if len(m.after) > 0 {
+			hint += fmt.Sprintf(" · After %d · Ctrl+O change", len(m.after))
+		}
+		if m.assign != "" {
+			hint += " · " + m.assign
+		}
+		if m.delivery == store.DeliverReview {
+			hint += " · Open PRs"
+		}
+		if m.delivery == store.DeliverGitHub {
+			hint += " · Wait for GitHub"
+		}
+		if m.check != "" {
+			hint += " · " + check
+		}
+		return hint + " · Enter submit · Ctrl+S later · /assign change"
 	}
 	if m.check != "" {
 		return check + " · Enter submit · Tab tasks"
 	}
-	return "Enter submit · / commands · Tab tasks"
-}
-
-func orderIDs(preferred string, tasks []store.Task) []string {
-	var ids []string
-	for _, branch := range branchOrder(preferred, tasks) {
-		for _, g := range groupBranch(branch, tasks) {
-			for _, task := range g.tasks {
-				ids = append(ids, task.ID)
-			}
-		}
-	}
-	return ids
-}
-
-type taskGroup struct {
-	key   string
-	tasks []store.Parent
-}
-
-func branchOrder(preferred string, tasks []store.Task) []string {
-	seen := map[string]bool{}
-	var rest []string
-	for _, task := range tasks {
-		if seen[task.TargetBranch] {
-			continue
-		}
-		seen[task.TargetBranch] = true
-		if task.TargetBranch != preferred {
-			rest = append(rest, task.TargetBranch)
-		}
-	}
-	slices.Sort(rest)
-	if preferred == "" {
-		return rest
-	}
-	return append([]string{preferred}, rest...)
-}
-
-func groupBranch(branch string, tasks []store.Task) []taskGroup {
-	order := []string{"needs_input", "running", "merge_pending", "queued", "complete", "failed"}
-	buckets := map[string][]store.Parent{}
-	for _, task := range tasks {
-		if task.TargetBranch != branch {
-			continue
-		}
-		k := groupKey(task.Parent)
-		buckets[k] = append(buckets[k], task.Parent)
-	}
-	var out []taskGroup
-	for _, key := range order {
-		items := buckets[key]
-		if len(items) == 0 {
-			continue
-		}
-		slices.SortFunc(items, func(a, b store.Parent) int {
-			return strings.Compare(a.CreatedAt, b.CreatedAt)
-		})
-		out = append(out, taskGroup{key: key, tasks: items})
-	}
-	return out
+	return shortcuts(m.width, "Enter submit", "Ctrl+S later", "Tab tasks", "F1 help", "/board", "/inbox", "/ tools", "Ctrl+F find")
 }
 
 func groupKey(p store.Parent) string {
@@ -1143,7 +1802,7 @@ func groupKey(p store.Parent) string {
 		return "needs_input"
 	}
 	switch p.Status {
-	case "running", "merge_pending", "queued", "complete", "failed":
+	case "running", "merge_pending", "review", "queued", "backlog", "paused", "cancelled", "published", "complete", "failed":
 		return p.Status
 	default:
 		return "failed"
@@ -1167,9 +1826,9 @@ func colorStatus(key string) lipgloss.Style {
 		return badStyle
 	case "running":
 		return warnStyle
-	case "merge_pending":
+	case "merge_pending", "review":
 		return pendStyle
-	case "complete", "passed":
+	case "complete", "published", "passed":
 		return okStyle
 	default:
 		return mutedStyle

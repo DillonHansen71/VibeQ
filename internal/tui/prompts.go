@@ -36,7 +36,7 @@ func (m *Model) openPhase(phase string) {
 	m.editPhase = &phaseEditor{phase: phase, input: input}
 	m.editPhase.resize(m.width, m.height)
 	m.editPhase.input.Focus()
-	m.help = false
+	m.guide = nil
 }
 func (e *phaseEditor) resize(w, h int) {
 	e.input.SetWidth(max(1, w-2))

@@ -68,7 +68,7 @@ func (m *Model) OpenSetup() {
 	if len(cfg.Discovered) == 0 {
 		m.setup.message = "Choose a role to add your installed assistant."
 	}
-	m.help = false
+	m.guide = nil
 }
 
 func inherited(role string) string {
@@ -233,6 +233,7 @@ func (m Model) setupKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					return m, nil
 				}
 				m.setup = nil
+				m.needsSetup = false
 				m.flash = "Assistant settings saved for new tasks"
 				var missing []string
 				for _, role := range teamRoles {

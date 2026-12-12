@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="880" height="536" viewBox="0 0 880 536" role="img" aria-labelledby="title desc">
+<title id="title">VibeQ batch review</title>
+<desc id="desc">Three requests selected for review. The settings screen uses the design assistant, shares wording with the first request and has a goal to keep the choice after reopening the app.</desc>
+<rect width="100%" height="100%" rx="12" fill="#111b22"/>
+<g font-family="Noto Sans Mono, DejaVu Sans Mono, Consolas, monospace" font-size="16.5" xml:space="preserve">
+  <text x="20" y="32" fill="#ffb27e" textLength="30" lengthAdjust="spacingAndGlyphs">▂▆▄</text>
+  <text x="60" y="32" fill="#96e8cf" font-weight="bold" textLength="50" lengthAdjust="spacingAndGlyphs">VibeQ</text>
+  <text x="130" y="32" fill="#e0e8ea" textLength="300" lengthAdjust="spacingAndGlyphs">Review batch · 3 of 3 selected</text>
+  <text x="20" y="53" fill="#96e8cf" font-weight="bold" textLength="350" lengthAdjust="spacingAndGlyphs">Queue now · Order possible overlaps</text>
+  <text x="380" y="53" fill="#a5b7ba" textLength="200" lengthAdjust="spacingAndGlyphs">· Review plans first</text>
+  <text x="20" y="74" fill="#a5b7ba" textLength="310" lengthAdjust="spacingAndGlyphs">main · Approve each local merge</text>
+  <text x="40" y="95" fill="#e0e8ea" textLength="480" lengthAdjust="spacingAndGlyphs">[✓]  1  Save a weekly email preference · overlap</text>
+  <rect x="20" y="100" width="810" height="21" fill="#264b47"/>
+  <text x="20" y="116" fill="#c5f5e6" font-weight="bold" textLength="810" lengthAdjust="spacingAndGlyphs">&gt; [✓]  2  Show the saved weekly email preference on the settings screen · overlap</text>
+  <text x="40" y="137" fill="#e0e8ea" textLength="320" lengthAdjust="spacingAndGlyphs">[✓]  3  Make a printable receipt</text>
+  <text x="20" y="179" fill="#e0e8ea" textLength="610" lengthAdjust="spacingAndGlyphs">Show the saved weekly email preference on the settings screen</text>
+  <text x="20" y="200" fill="#50666d" textLength="840" lengthAdjust="spacingAndGlyphs">────────────────────────────────────────────────────────────────────────────────────</text>
+  <text x="20" y="221" fill="#c3bafa" textLength="90" lengthAdjust="spacingAndGlyphs">Assistant</text>
+  <text x="130" y="221" fill="#e0e8ea" textLength="330" lengthAdjust="spacingAndGlyphs">Design and frontend · Claude Code</text>
+  <text x="130" y="242" fill="#a5b7ba" textLength="560" lengthAdjust="spacingAndGlyphs">“settings screen” matches your design and frontend role.</text>
+  <text x="20" y="263" fill="#a5b7ba" textLength="350" lengthAdjust="spacingAndGlyphs">Checks     Review · formatting only</text>
+  <text x="20" y="284" fill="#ffb27e" textLength="350" lengthAdjust="spacingAndGlyphs">Heads up   Possible overlap with #1</text>
+  <text x="20" y="305" fill="#96e8bb" textLength="40" lengthAdjust="spacingAndGlyphs">Goal</text>
+  <text x="130" y="305" fill="#e0e8ea" textLength="470" lengthAdjust="spacingAndGlyphs">My choice is still there when I reopen the app.</text>
+  <text x="20" y="473" fill="#50666d" textLength="840" lengthAdjust="spacingAndGlyphs">────────────────────────────────────────────────────────────────────────────────────</text>
+  <text x="20" y="494" fill="#a5b7ba" textLength="740" lengthAdjust="spacingAndGlyphs">a role · e edit · g goal · w wait · x combine · J/K move · u undo · m plan</text>
+  <text x="20" y="515" fill="#a5b7ba" textLength="740" lengthAdjust="spacingAndGlyphs">↑↓ choose · Space include · o order · s save later · Enter review · ? keys</text>
+</g>
+</svg>

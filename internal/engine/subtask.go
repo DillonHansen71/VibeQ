@@ -49,7 +49,24 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 		sub.Status = "running"
 	}
 	if sub.BaseCommit == "" {
-		tip, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+		var tip string
+		if task.Hosted() {
+			tip, err = gitx.FetchReviewBase(ctx, repo, task.Project, task.TargetBranch, sub.ID)
+			if err == nil {
+				err = checkPrerequisites(st, repo, task, sub, tip)
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return blockSub(st, sub, "github", "github", "Could not read the GitHub target", err.Error())
+			}
+		} else {
+			tip, err = gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
+		}
+		if err == nil {
+			err = checkTaskDependencies(st, repo, task.ID, tip)
+		}
 		if err != nil {
 			return err
 		}
@@ -87,9 +104,23 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 			return err
 		}
 	}
+	var publication store.Publication
+	if task.Hosted() {
+		publication, err = preparePublication(st, repo, task, sub.ID, sub.BaseCommit, sub.CandidateCommit)
+		if err != nil {
+			return blockSub(st, sub, "github", "github", "Could not prepare the pull request", err.Error())
+		}
+		sub.CandidateCommit = publication.Candidate
+		if publication.Revision != "" {
+			sub.Prompt += "\nRequested revision:\n" + publication.Revision
+		}
+	}
 	if task.Mode == config.VibeMax {
 		if err := st.SkipPhases(task.ID, sub.ID, sub.CandidateCommit, "model_review", "acceptance"); err != nil {
 			return err
+		}
+		if task.Hosted() {
+			return offerPublication(st, repo, publication)
 		}
 		return st.ReadyToMerge(task.ID, sub.ID, true)
 	}
@@ -110,6 +141,9 @@ func advanceOneSubtask(ctx context.Context, st *store.Store, repo string, task s
 		if err := runSubtaskAcceptance(ctx, st, repo, task, workCfg, sub, paths.Worktree(repo, "work-"+sub.ID), sub.CandidateCommit, "acceptance"); err != nil {
 			return err
 		}
+	}
+	if task.Hosted() {
+		return offerPublication(st, repo, publication)
 	}
 	return st.ReadyToMerge(task.ID, sub.ID, cfg.AutoMerge)
 }
@@ -166,30 +200,8 @@ func mergeSubtaskOnce(ctx context.Context, st *store.Store, repo string, task st
 	if sub.CandidateCommit == "" {
 		return fmt.Errorf("subtask %s has no candidate commit", sub.ID)
 	}
-	landing, err := gitx.PrepareLanding(repo, sub.BaseCommit, sub.CandidateCommit, tip, paths.Worktree(repo, "merge-"+sub.ID))
-	if errors.Is(err, gitx.ErrConflict) {
-		instructions, lookupErr := conflictRework(st, &cfg, task, sub.ID, sub.CandidateCommit, tip, sub.Profile)
-		if lookupErr != nil {
-			return lookupErr
-		}
-		if instructions != "" || cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
-			repairInput := sub
-			if instructions != "" {
-				repairInput.Prompt += "\nAgreed next step: " + instructions
-			}
-			landing, err = reworkSubtaskConflict(ctx, st, repo, task, cfg, repairInput, tip)
-			if err != nil {
-				return err
-			}
-			if instructions != "" {
-				if checkErr := gitx.CheckConflictResolution(repo, tip, landing); checkErr != nil {
-					return blockSub(st, sub, "merge", "merge", "merge conflict", checkErr.Error())
-				}
-			}
-		} else {
-			return blockSub(st, sub, "merge", "merge", "merge conflict", err.Error())
-		}
-	} else if err != nil {
+	landing, err := prepareLocalLanding(ctx, st, repo, task, cfg, &sub, tip)
+	if err != nil {
 		return err
 	}
 	tip2, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
@@ -293,14 +305,14 @@ func runSubtaskWork(ctx context.Context, st *store.Store, repo string, task stor
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(subEnv(task, sub, head), sub.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, sub.Key+" · Work"), cfg.Team.Worker(sub.Profile, false), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Work, phaseEnv(workEnv(subEnv(task, sub, head), sub.Prompt, task.Plan), cfg, "work"), tasklog.Open(repo, task.ID, sub.Key+" · Work"), cfg.Team.Worker(sub.Profile, false), "work")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
-		return retryOrBlockSub(st, sub, "work", "work command failed", evidence)
+		return retryOrBlockSub(st, sub, "work", assistantProblem(err, "work command failed"), evidence)
 	}
 	dirty, err = gitx.Dirty(wt)
 	if err != nil {
@@ -348,22 +360,22 @@ func runSubtaskReview(ctx context.Context, st *store.Store, repo string, task st
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, sub.Key+" · Review"), cfg.Team.For("review"), true)
+	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Review, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "validation"), tasklog.Open(repo, task.ID, sub.Key+" · Review"), cfg.Team.For("review"), "review")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, evidence, hash, tokens)
+		if summary := assistantProblem(err, ""); summary != "" {
+			return blockSub(st, sub, "model_review", "model_review", summary, evidence)
+		}
 		return validationFailed(st, task, sub.ID, "model_review", "model review failed", evidence)
 	}
-	dirty, err := gitx.Dirty(wt)
-	if err != nil {
-		return err
-	}
-	if dirty {
-		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, "model review changed the worktree\n"+trim(out), hash, tokens)
-		return validationFailed(st, task, sub.ID, "model_review", "model review changed the worktree", trim(out))
+	if err := gitx.VerifyCheckout(wt, sub.CandidateCommit, false); err != nil {
+		evidence := trim(err.Error() + "\n" + out)
+		_ = st.FinishPhase(phaseID, "failed", sub.CandidateCommit, evidence, hash, tokens)
+		return validationFailed(st, task, sub.ID, "model_review", "model review changed the worktree", evidence)
 	}
 	return st.FinishPhase(phaseID, "passed", sub.CandidateCommit, "reviewed "+sub.CandidateCommit+"\n"+trim(out), hash, tokens)
 }
@@ -402,6 +414,9 @@ func runSubtaskAcceptance(ctx context.Context, st *store.Store, repo string, tas
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if err == nil {
+		err = gitx.VerifyCheckout(worktree, commit, true)
+	}
 	if err != nil {
 		evidence := trim(fmt.Sprintf("candidate %s\n%s\n%s", commit, out, err.Error()))
 		_ = st.FinishPhase(phaseID, "failed", commit, evidence, hash, tokens)
@@ -438,14 +453,14 @@ func runSubtaskRework(ctx context.Context, st *store.Store, repo string, task st
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, base), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Repair"), cfg.Team.Worker(sub.Profile, true), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, wt, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, base), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Repair"), cfg.Team.Worker(sub.Profile, true), "repair")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
 	if err != nil {
 		evidence := trim(out + "\n" + err.Error())
 		_ = st.FinishPhase(phaseID, "failed", "", evidence, "", tokens)
-		return retryOrBlockSub(st, sub, "rework", "rework command failed", evidence)
+		return retryOrBlockSub(st, sub, "rework", assistantProblem(err, "rework command failed"), evidence)
 	}
 	dirty, err := gitx.Dirty(wt)
 	if err != nil {
@@ -520,6 +535,9 @@ func runParentCriterion(ctx context.Context, st *store.Store, repo string, task 
 	out, tokens, err := execCmd(ctx, wt, []string{"sh", "-c", command}, env, tasklog.Open(repo, task.ID, sub.Key+" · "+phase))
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if err == nil {
+		err = gitx.VerifyCheckout(wt, landing, true)
 	}
 	if err == nil {
 		return st.FinishPhase(phaseID, "passed", landing, "passed "+landing+"\n"+trim(out), hash, tokens)
@@ -599,6 +617,9 @@ func reworkSubtaskConflict(ctx context.Context, st *store.Store, repo string, ta
 		return "", err
 	}
 	if err := gitx.CherryPickCandidate(wt, sub.BaseCommit, sub.CandidateCommit); err != nil {
+		if !errors.Is(err, gitx.ErrConflict) {
+			return "", err
+		}
 		err = runUntil(ctx, func() error {
 			return runSubtaskConflictRework(ctx, st, repo, task, cfg, sub, wt)
 		})
@@ -615,7 +636,7 @@ func runSubtaskConflictRework(ctx context.Context, st *store.Store, repo string,
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Conflict repair"), cfg.Team.Worker(sub.Profile, true), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(subEnv(task, sub, sub.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, sub.Key+" · Conflict repair"), cfg.Team.Worker(sub.Profile, true), "conflict")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

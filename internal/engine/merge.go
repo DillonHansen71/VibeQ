@@ -86,30 +86,8 @@ func mergeOnce(ctx context.Context, st *store.Store, repo string, task store.Par
 	if task.CandidateCommit == "" {
 		return fmt.Errorf("task %s has no candidate commit", task.ID)
 	}
-	landing, err := gitx.PrepareLanding(repo, task.BaseCommit, task.CandidateCommit, tip, paths.Worktree(repo, "merge-"+task.ID))
-	if errors.Is(err, gitx.ErrConflict) {
-		instructions, lookupErr := conflictRework(st, &cfg, task, "", task.CandidateCommit, tip, task.Profile)
-		if lookupErr != nil {
-			return lookupErr
-		}
-		if instructions != "" || cfg.ConflictPolicy == "rework" && (!cfg.AutoMerge || task.Mode == config.VibeMax) {
-			repairInput := task
-			if instructions != "" {
-				repairInput.Prompt += "\nAgreed next step: " + instructions
-			}
-			landing, err = reworkConflict(ctx, st, repo, repairInput, cfg, tip)
-			if err != nil {
-				return err
-			}
-			if instructions != "" {
-				if checkErr := gitx.CheckConflictResolution(repo, tip, landing); checkErr != nil {
-					return block(st, task.ID, "merge", "merge", "merge conflict", checkErr.Error())
-				}
-			}
-		} else {
-			return block(st, task.ID, "merge", "merge", "merge conflict", err.Error())
-		}
-	} else if err != nil {
+	landing, err := prepareLocalLanding(ctx, st, repo, task, cfg, nil, tip)
+	if err != nil {
 		return err
 	}
 	tip2, err := gitx.RevParse(repo, "refs/heads/"+task.TargetBranch)
@@ -261,6 +239,9 @@ func reworkConflict(ctx context.Context, st *store.Store, repo string, task stor
 		return "", err
 	}
 	if err := gitx.CherryPickCandidate(wt, task.BaseCommit, task.CandidateCommit); err != nil {
+		if !errors.Is(err, gitx.ErrConflict) {
+			return "", err
+		}
 		// Leave the conflict in place for the rework command.
 		err = runUntil(ctx, func() error {
 			return runParentRework(ctx, st, repo, task, cfg, wt)
@@ -278,7 +259,7 @@ func runParentRework(ctx context.Context, st *store.Store, repo string, task sto
 	if err != nil {
 		return err
 	}
-	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(envFor(task, task.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, "Repair"), cfg.Team.Worker(task.Profile, true), false)
+	out, tokens, err := execAssistant(ctx, st, task.ID, worktree, cfg.Commands.Rework, phaseEnv(envFor(task, task.CandidateCommit), cfg, "rework"), tasklog.Open(repo, task.ID, "Repair"), cfg.Team.Worker(task.Profile, true), "conflict")
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
@@ -361,10 +342,7 @@ func resumeCheckoutMerges(st *store.Store, repo string) error {
 func conflictRework(st *store.Store, cfg *config.Config, task store.Parent, child, candidate, tip, profile string) (string, error) {
 	instructions, err := st.AgreedConflict(task.ID, child, candidate, tip)
 	if instructions != "" && len(cfg.Commands.Rework) == 0 {
-		cfg.Commands.Rework = findProfile(*cfg, profile).Work
-		if len(cfg.Commands.Rework) == 0 {
-			cfg.Commands.Rework = cfg.Commands.Work
-		}
+		cfg.Commands.Rework = repairCommand(*cfg, profile)
 	}
 	return instructions, err
 }

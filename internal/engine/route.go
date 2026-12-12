@@ -27,7 +27,20 @@ type routeDeliverable struct {
 // routeTask persists the routing result before any subtask harness starts.
 // One deliverable stays a childless parent. Several deliverables become subtasks.
 func routeTask(ctx context.Context, st *store.Store, repo string, task store.Parent, cfg config.Config) error {
-	if _, ok := cfg.Team["frontend"]; ok && config.FrontendRequest(task.Prompt) {
+	if cfg.Assignment == "auto" {
+		plan, err := assignWork(ctx, st, repo, task, cfg)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err != nil {
+			return block(st, task.ID, "planning", "routing", assistantProblem(err, "Could not assign the work"), err.Error())
+		}
+		return saveRoute(st, task, cfg, plan)
+	}
+	if cfg.Assignment != "" {
+		return st.MarkRouted(task.ID, cfg.Assignment)
+	}
+	if cfg.UseDesignRole(task.Prompt) {
 		return st.MarkRouted(task.ID, "frontend")
 	}
 	if len(cfg.Commands.Route) == 0 {
@@ -52,6 +65,13 @@ func routeTask(ctx context.Context, st *store.Store, repo string, task store.Par
 	if err := json.Unmarshal([]byte(jsonObject(out)), &plan); err != nil {
 		return fmt.Errorf("route json: %w\n%s", err, trim(out))
 	}
+	if err := validateDependencies(plan.Deliverables); err != nil {
+		return err
+	}
+	return saveRoute(st, task, cfg, plan)
+}
+
+func saveRoute(st *store.Store, task store.Parent, cfg config.Config, plan routePlan) error {
 	if len(plan.Deliverables) <= 1 {
 		name := cfg.Profile.Name
 		if len(plan.Deliverables) == 1 && plan.Deliverables[0].Profile != "" {
@@ -149,7 +169,7 @@ func proposePlan(ctx context.Context, repo string, st *store.Store, task store.P
 		return ctx.Err()
 	}
 	if err != nil {
-		return block(st, task.ID, "planning", "planning", "Could not generate a plan", err.Error())
+		return block(st, task.ID, "planning", "planning", assistantProblem(err, "Could not generate a plan"), err.Error())
 	}
 	plan.WriteString("\nImplementation plan\n" + proposal)
 	if task.Mode != config.Vibes {

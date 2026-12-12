@@ -505,6 +505,51 @@ func TestFirstTaskOpensSetupAndKeepsDraft(t *testing.T) {
 	}
 }
 
+func TestFirstRequestExplainsWhenAssistantsWillStart(t *testing.T) {
+	repo := initRepo(t)
+	if err := os.WriteFile(paths.Config(repo), []byte("{}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.SaveConflicts(repo, "propose"); err != nil {
+		t.Fatal(err)
+	}
+	if !config.NeedsSetup(repo) {
+		t.Fatal("conflict settings bypassed assistant setup")
+	}
+	if err := config.SaveAssistantLimit(repo, "codex", config.AssistantLimit{}, config.AssistantLimit{Parallel: 1}); err != nil {
+		t.Fatal(err)
+	}
+	if !config.NeedsSetup(repo) {
+		t.Fatal("limits bypassed assistant setup")
+	}
+	m := tui.New(repo)
+	shows(t, &m, "No tasks yet", "/setup", "Choose your assistants")
+	submit(&m, "Offer weekly emails")
+	shows(t, &m, "Choose your assistants")
+	for range 5 {
+		press(&m, tea.KeyDown)
+	}
+	press(&m, tea.KeyEnter)
+	shows(t, &m, "Offer weekly emails", "Work starts after planning", "merge automatically after checks", "/batch", "/bots")
+	if strings.Contains(m.View(), "/setup") || config.NeedsSetup(repo) || len(state(t, repo).Tasks) != 0 {
+		t.Fatal(m.View())
+	}
+	checkPanelSize(t, &m)
+	m = tui.New(repo)
+	submit(&m, "/merge manual")
+	submit(&m, "/mode vibes")
+	shows(t, &m, "You approve the plan first", "You approve each merge")
+	submit(&m, "/mode vibe-maxing")
+	shows(t, &m, "Review and checks are skipped", "Changes merge automatically")
+	checkPanelSize(t, &m)
+	typeText(&m, "Save a weekly email preference")
+	press(&m, tea.KeyCtrlS)
+	got := state(t, repo)
+	if len(got.Tasks) != 1 || got.Tasks[0].Status != "backlog" {
+		t.Fatal(got)
+	}
+}
+
 func TestEditPhasePromptFromSlashPicker(t *testing.T) {
 	repo := initRepo(t)
 	m := tui.New(repo)

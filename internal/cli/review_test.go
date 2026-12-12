@@ -293,3 +293,62 @@ func TestAutomaticMergeWaitsForRebase(t *testing.T) {
 		t.Fatal("delivery did not resume")
 	}
 }
+
+func TestConflictResolutionGetsItsOwnReview(t *testing.T) {
+	for _, tc := range []struct {
+		name, repair, review string
+		pass                 bool
+	}{
+		{"unresolved markers", "true", "true", false},
+		{"lost earlier change", "echo new > README.md", "grep -q previous README.md", false},
+		{"both changes", "echo 'previous new' > README.md", `test "$(git rev-parse HEAD)" = "$VIBEQ_COMMIT"
+test "$(git rev-parse HEAD^)" = "$VIBEQ_BASE"
+case "$VIBEQ_PROMPT" in *"Keep previous wording"*) ;; *) exit 1 ;; esac
+grep -q "previous new" README.md`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			cfg := config.Default()
+			cfg.ConflictPolicy = "rework"
+			cfg.AutoMerge = false
+			cfg.Commands.Work = []string{"sh", "-ec", `case "$VIBEQ_PROMPT" in *previous*) echo previous > README.md;; *) echo new > README.md;; esac`}
+			cfg.Commands.Review = []string{"sh", "-ec", `if [ "$VIBEQ_CONFLICT_REVIEW" = 1 ]; then
+` + tc.review + "\nfi"}
+			cfg.Commands.Rework = []string{"sh", "-ec", tc.repair}
+			if err := config.Save(repo, cfg); err != nil {
+				t.Fatal(err)
+			}
+			for _, title := range []string{"Keep previous wording", "Also add new wording"} {
+				run(t, repo, "submit", title)
+			}
+			run(t, repo, "worker", "--once")
+			tasks := snap(t, repo).Tasks
+			run(t, repo, "merge", tasks[0].ID)
+			run(t, repo, "worker", "--once")
+			tip := git(t, repo, "rev-parse", "main")
+			run(t, repo, "merge", tasks[1].ID)
+			run(t, repo, "worker", "--once")
+			after := snap(t, repo)
+			got := after.Tasks[1]
+			if !tc.pass {
+				if !got.NeedsInput || got.Status == "complete" || git(t, repo, "rev-parse", "main") != tip {
+					t.Fatalf("bad fix landed: %+v", got.Parent)
+				}
+				in := openInput(t, after, got.ID)
+				if in.Summary != "merge conflict" || !(strings.Contains(in.Evidence, "Conflict review failed") || strings.Contains(in.Evidence, "conflict marker")) {
+					t.Fatal(in)
+				}
+				return
+			}
+			if got.Status != "complete" || git(t, repo, "show", "main:README.md") != "previous new" {
+				t.Fatal(after.Inputs)
+			}
+			for _, p := range got.Phases {
+				if p.Phase == "conflict_review" && p.Status == "passed" && p.CommitID == got.LandingCommit {
+					return
+				}
+			}
+			t.Fatal("missing review on repaired revision")
+		})
+	}
+}

@@ -173,3 +173,93 @@ fi`}
 	}
 	t.Fatal("missing validation of the agreed repair")
 }
+
+func TestNewProjectChoosePreviewAndReviseLocalConflictFix(t *testing.T) {
+	for _, automatic := range []bool{true, false} {
+		name := "Ask first"
+		if automatic {
+			name = "Suggest a fix"
+		}
+		t.Run(name, func(t *testing.T) {
+			repo := initRepo(t)
+			git(t, repo, "switch", "main")
+			cfg := config.Default()
+			cfg.AutoMerge = true
+			cfg.Commands.Plan = []string{"sh", "-ec", `case "$(cat)" in *"Help the user decide"*) echo '{"message":"How should these options be combined?"}' ;; *) echo 'Add a daily option.' ;; esac`}
+			cfg.Commands.Work = []string{"sh", "-ec", `echo daily > README.md`}
+			cfg.Commands.Rework = []string{"sh", "-ec", `test "$VIBEQ_CONFLICT_FIX" = 1
+case "$VIBEQ_PROMPT" in
+ *"daily first"*) echo 'daily and weekly' > README.md ;;
+ *) echo 'weekly and daily' > README.md ;;
+esac
+echo "VIBEQ_SUMMARY=Kept $(cat README.md)."
+echo 'VIBEQ_TRY=Open the schedule and check both options.'`}
+			cfg.Commands.Acceptance = []string{"sh", "-ec", `grep -q daily README.md`}
+			if err := config.Save(repo, cfg); err != nil {
+				t.Fatal(err)
+			}
+			m := tui.New(repo)
+			want := func(terms ...string) {
+				t.Helper()
+				v := m.View()
+				for _, term := range terms {
+					if !strings.Contains(v, term) {
+						t.Fatalf("missing %q\n%s", term, v)
+					}
+				}
+			}
+			if automatic {
+				submit(&m, "/conflicts")
+				want("Propose a fix and wait for my approval")
+				press(&m, tea.KeyDown)
+				press(&m, tea.KeyEnter)
+				want("Propose a fix for my approval")
+			}
+			submit(&m, "Offer a daily option.")
+			if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("weekly\n"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			git(t, repo, "commit", "-am", "Offer weekly")
+			original := git(t, repo, "rev-parse", "HEAD")
+			open := func() {
+				t.Helper()
+				work(t, repo)
+				if got := git(t, repo, "rev-parse", "HEAD"); got != original {
+					t.Fatalf("branch changed before approval %s", got)
+				}
+				m = tui.New(repo)
+				submit(&m, "/inbox")
+				press(&m, tea.KeyEnter)
+			}
+			open()
+			if !automatic {
+				want("How should these options be combined?", "x propose a fix")
+				typeText(&m, "x")
+				open()
+			}
+			want("Proposed conflict fix", "Kept weekly and daily.", "outside VibeQ", "README.md")
+			typeText(&m, "v")
+			want("Quick review", "awaiting approval", "Kept weekly and daily.", "Open the schedule")
+			if strings.Contains(m.View(), "Combined local result") || len(state(t, repo).Tasks[0].Guidance()) != 0 {
+				t.Fatal("presented an unapproved fix as merged", m.View())
+			}
+			press(&m, tea.KeyEsc)
+			typeText(&m, "d")
+			want("Proposed fix", "+weekly and daily", "-weekly")
+			press(&m, tea.KeyTab)
+			want("Original request", "+daily", "-readme")
+			press(&m, tea.KeyTab)
+			want("Changes already on the branch", "+weekly")
+			press(&m, tea.KeyEsc)
+			press(&m, tea.KeyEnter)
+			submit(&m, "Put daily first.")
+			open()
+			want("Proposed conflict fix", "Kept daily and weekly.")
+			typeText(&m, "a")
+			work(t, repo)
+			if got := git(t, repo, "show", "main:README.md"); got != "daily and weekly" || state(t, repo).Tasks[0].Status != "complete" {
+				t.Fatalf("merge result %q, %+v", got, state(t, repo).Inputs)
+			}
+		})
+	}
+}

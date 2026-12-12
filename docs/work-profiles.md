@@ -8,6 +8,12 @@ Open VibeQ in your project and type `/setup`. New projects open the setup screen
 
 Use the arrow keys to move, **Enter** to choose, and **Esc** to go back. Leaving the main setup screen with **Esc** discards your edits. You can reopen setup at any time. Saved choices apply to new tasks in this project.
 
+## Choose who works on the next request
+
+Open **/assign**. Pick a role to send the whole request to that assistant. Choose **auto** to let the planner divide the request among your configured assistants. Choose **project** to return to your usual routing. This choice applies to the next request you submit or save for later.
+
+For example, select **Vibes** under **/mode**, choose **auto** under **/assign** and ask “Save a weekly email preference and display it in settings.” If the planner splits the work, the plan shows each assignment and which parts wait for others. Open **/inbox** to review it before work starts.
+
 ## Have Claude handle design
 
 For example, choose **Codex** for **General work**. Then choose **Design and frontend → Claude Code → sonnet → high** and save. Start a request with **Design:** to give it to Claude:

@@ -18,6 +18,8 @@ import (
 // checks, the ref update, publication, and cleanup for every target branch.
 func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, stopWhenIdle func() bool) error {
 	ctx, cancel := context.WithCancel(ctx)
+	pool := newPool(st)
+	ctx = context.WithValue(ctx, assistantPoolKey{}, pool)
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 	type result struct {
@@ -27,6 +29,11 @@ func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, s
 	finished := make(chan result)
 	active := map[string]bool{}
 	merging := ""
+	hosted := ""
+	refreshing := ""
+	// A single pass must finish even if polling a large project takes
+	// longer than the refresh interval. New publications are always due.
+	refreshThrough := store.Now()
 	start := func(parent string, run func() error) {
 		active[parent] = true
 		workers.Go(func() {
@@ -46,6 +53,7 @@ func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, s
 		}
 		if settings, err := config.ReadQueue(repo); err == nil {
 			limit = settings.ParallelTasks
+			pool.update(settings.AssistantLimits)
 		}
 		scheduled, err := dispatchDue(st, repo)
 		if err != nil {
@@ -64,12 +72,59 @@ func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, s
 				start(parent, func() error { return landTask(ctx, st, repo, parent, child) })
 			}
 		}
+		if hosted == "" {
+			pub, ok, err := st.NextPublication(slices.Collect(maps.Keys(active)))
+			if err != nil {
+				return err
+			}
+			if ok {
+				hosted = pub.ParentID
+				start(hosted, func() error { return processPublication(ctx, st, repo, pub) })
+			}
+		}
+		if refreshing == "" {
+			if forever {
+				refreshThrough = store.Now()
+			}
+			pub, ok, err := st.NextRefresh(slices.Collect(maps.Keys(active)), refreshThrough)
+			if err != nil {
+				return err
+			}
+			if ok {
+				refreshing = pub.ParentID
+				start(refreshing, func() error { return processPublication(ctx, st, repo, pub) })
+			}
+		}
 		working := len(active)
 		if merging != "" {
 			working--
 		}
+		if hosted != "" {
+			working--
+		}
+		if refreshing != "" {
+			working--
+		}
 		for working < limit {
 			busy := slices.Collect(maps.Keys(active))
+			fix, ok, err := st.NextFix(busy)
+			if err != nil {
+				return err
+			}
+			if ok {
+				start(fix.ParentID, func() error { return proposeFix(ctx, st, repo, fix) })
+				working++
+				continue
+			}
+			revision, ok, err := st.NextRevision(busy)
+			if err != nil {
+				return err
+			}
+			if ok {
+				start(revision.ParentID, func() error { return revisePR(ctx, st, repo, revision) })
+				working++
+				continue
+			}
 			in, ok, err := st.NextRepair(busy)
 			if err != nil {
 				return err
@@ -111,6 +166,12 @@ func runQueue(ctx context.Context, st *store.Store, repo string, forever bool, s
 			delete(active, r.parent)
 			if merging == r.parent {
 				merging = ""
+			}
+			if hosted == r.parent {
+				hosted = ""
+			}
+			if refreshing == r.parent {
+				refreshing = ""
 			}
 			if r.err != nil && !errors.Is(r.err, errBlocked) && !errors.Is(r.err, errIdle) && !errors.Is(r.err, errQueueBusy) {
 				return r.err

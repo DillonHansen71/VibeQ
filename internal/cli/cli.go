@@ -11,11 +11,14 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync"
 	"syscall"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"golang.org/x/term"
 
+	"vibeq/internal/alerts"
+	"vibeq/internal/bot"
 	"vibeq/internal/config"
 	"vibeq/internal/engine"
 	"vibeq/internal/gitx"
@@ -32,6 +35,8 @@ func Run(args []string) int {
 	repoFlag, rest := peelRepo(args)
 	if len(rest) > 0 {
 		switch rest[0] {
+		case "mcp":
+			return mcpCommand(repoFlag, rest[1:])
 		case "version", "--version":
 			if len(rest) != 1 {
 				fmt.Fprintln(os.Stderr, "usage: vibeq version")
@@ -79,6 +84,24 @@ func Run(args []string) int {
 			return 1
 		}
 		fmt.Printf("initialized %s · open vibeq setup to choose your assistants\n", paths.Dir(repo))
+		return 0
+	case "manage", "pr", "publish", "verify", "start", "after", "history", "discussion", "batches", "inbox", "queue", "overlaps", "assistants", "show", "events", "recap", "reply", "accept", "propose", "diff", "request-changes":
+		if err == nil {
+			err = delegation(repo, rest[0], rest[1:])
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vibeq %s: %v\n", rest[0], err)
+			return 1
+		}
+		return 0
+	case "batch", "start-batch":
+		if err == nil {
+			err = batchCommand(repo, rest[0], rest[1:])
+		}
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "vibeq %s: %v\n", rest[0], err)
+			return 1
+		}
 		return 0
 	case "submit":
 		if err != nil {
@@ -134,12 +157,24 @@ func submit(repo string, args []string) int {
 	mode := fs.String("mode", config.Vibing, "vibes, vibing, or vibe-maxing")
 	branch := fs.String("branch", "", "target branch")
 	check := fs.String("check", "", "acceptance command")
+	priority := fs.String("priority", "normal", "high, normal or low")
+	assign := fs.String("assign", "", "use auto or a configured work profile")
+	delivery := fs.String("deliver", "", "local, review or github")
+	follow := fs.String("follow-up", "", "reference an earlier request and use its destination")
+	var after []string
+	fs.Func("after", "wait for a task to merge (repeat for more)", func(value string) error {
+		after = append(after, strings.Split(value, ",")...)
+		return nil
+	})
+	requester := fs.String("from", "", "requester label")
+	key := fs.String("request-id", "", "retry key scoped to the requester")
+	later := fs.Bool("backlog", false, "save for later")
 	if err := fs.Parse(args); err != nil {
 		fmt.Fprintf(os.Stderr, "vibeq submit: %v\n", err)
 		return 1
 	}
 	prompt := strings.TrimSpace(strings.Join(fs.Args(), " "))
-	id, err := engine.Submit(repo, *branch, prompt, *check, *mode)
+	id, err := engine.SubmitRequest(repo, engine.Request{Priority: *priority, Branch: *branch, Prompt: prompt, Check: *check, Mode: *mode, Requester: *requester, RequestID: *key, Backlog: *later, Assign: *assign, Delivery: *delivery, After: after, FollowUp: *follow})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "vibeq submit: %v\n", err)
 		return 1
@@ -162,6 +197,10 @@ func planResponse(repo, action string, args []string) int {
 			return 1
 		}
 		feedback = strings.TrimSpace(strings.Join(args[1:], " "))
+	}
+	if err := config.EnsureStorage(repo); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
 	}
 	st, err := store.Open(repo)
 	if err != nil {
@@ -215,7 +254,13 @@ func worker(repo string, args []string) int {
 			current, err := os.Stat(path)
 			return err == nil && !os.SameFile(current, original)
 		}
+		serviceCtx, stopService := context.WithCancel(ctx)
+		var services sync.WaitGroup
+		services.Go(func() { bot.RunManaged(serviceCtx, repo) })
+		services.Go(func() { alerts.Run(serviceCtx, repo) })
 		runErr = engine.Run(ctx, repo, replaced)
+		stopService()
+		services.Wait()
 		if runErr == nil && ctx.Err() == nil {
 			// The worker lock is close-on-exec. The new process reacquires it.
 			runErr = syscall.Exec(path, []string{path, "--repo", repo, "worker"}, os.Environ())
@@ -385,6 +430,12 @@ func status(repo string, args []string) int {
 		if task.NeedsInput {
 			mark = "needs input"
 		}
+		if task.WaitingForAssistant || task.Hosted() {
+			mark = task.Progress()
+		}
+		if task.Manageable() && task.Priority != "normal" {
+			mark += " · " + task.Priority
+		}
 		fmt.Printf("%s  %-14s  %s  %s\n", task.ID, mark, task.TargetBranch, oneLine(task.Prompt))
 		for _, in := range snap.Inputs {
 			if in.ParentID == task.ID {
@@ -431,8 +482,14 @@ func runTUI(repo string, setup bool) int {
 		fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
 		return 1
 	}
+	reader, err := store.Open(repo)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "vibeq: %v\n", err)
+		return 1
+	}
+	defer reader.Close()
 	startWorker(repo)
-	model := tui.New(repo)
+	model := tui.NewWithReader(repo, reader)
 	if setup || config.NeedsSetup(repo) {
 		model.OpenSetup()
 	}
@@ -532,10 +589,50 @@ const usage = `vibeq manages agent changes on a local git branch.
 
   vibeq                              open the TUI
   vibeq setup                        choose assistants, models, and effort
+  vibeq mcp [--help]                 connect a bot to this project
   vibeq version                      print the installed version and revision
   vibeq update [--check] [--channel stable|main]
   vibeq init                         discover the repo and write .vibeq/config.json
-  vibeq submit [--mode vibes|vibing|vibe-maxing] [--branch name] [--check cmd] <prompt>
+  vibeq submit [--mode vibes|vibing|vibe-maxing] [--branch name] [--check cmd]
+               [--assign auto|profile] [--deliver local|review|github] [--backlog] [--priority high|normal|low]
+               [--after task] [--follow-up task] [--from name] [--request-id key] <prompt>
+  vibeq start <task>                 start a saved request
+  vibeq batch [--preview] [--ordered] [--backlog] [--json] [--branch name] [--mode mode]
+              [--assign role] [--priority level] [--after task] [--deliver choice] [--project-merge]
+              [--from name] [--request-id key] [--stdin | <request> ...]
+  vibeq manage <task> pause|resume|cancel|restore
+  vibeq manage <task> priority high|normal|low
+  vibeq manage <task> assign auto|project|role
+  vibeq start-batch <batch-id>       start the remaining saved requests in a batch
+  vibeq pr <task> <url> [state]      link a pull request or report its status locally
+  vibeq pr sync [task [url]]         refresh GitHub reviews, checks and comments
+  vibeq pr revise <task> <url> <changes>   ask an assistant to update an open PR
+  vibeq pr keep <task> <url> <revision>    set the draft aside and keep tracking the PR
+  vibeq pr diff <task> <url>               preview outside edits to a VibeQ PR
+  vibeq pr recheck <task> <url> <revision> trust edits and run configured checks
+  vibeq pr merge <task> <url> <base> <head> [merge|squash|rebase]
+                                     merge one approved GitHub PR after checks
+  vibeq publish <decision>           authorize this exact revision for GitHub
+  vibeq verify <decision>            recheck a GitHub merge
+  vibeq history [--json] [--file path] [--from requester] [--by assistant] [--branch name]
+                [--since date] [--before date] [--area name] [words]
+  vibeq propose <decision> [details] prepare a private fix for a local conflict
+  vibeq diff <decision>              compare a proposed fix with both changes
+  vibeq events [--json] [--from name] [--after cursor] [--limit count] [--wait 30s] [task]
+                                     follow project activity across reconnects
+  vibeq recap [--json] [--after cursor | --mark-seen cursor]
+  vibeq discussion [--json] <timeline number>   read a saved discussion
+  vibeq batches [--json] [batch-id]  list batches or see the cards in one batch
+  vibeq inbox [--json] [--batch id]  see pending decisions
+  vibeq queue [--json] [--batch id]  see local merge order, PRs and dependencies
+  vibeq assistants [--json]          see assistant limits, active calls and waits
+  vibeq overlaps [--json] [task]     find pending changes to the same files
+  vibeq after <task> <task...>       set prerequisites before work starts
+  vibeq after <task> --clear         remove prerequisites before work starts
+  vibeq show [--json] [--wait 30s] <task>   get a concise task update
+  vibeq reply <decision> <message>   discuss a question from the inbox
+  vibeq request-changes <decision> <changes>   revise a local change before merge
+  vibeq accept <decision>            accept the displayed proposal or merge
   vibeq worker [--once]              run phases and merges outside the TUI
   vibeq merge <task>                 ask the worker to land a verified task
   vibeq approve <task>               approve an implementation or repair plan

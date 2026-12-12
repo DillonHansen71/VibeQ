@@ -3,8 +3,10 @@
 package gitx
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -43,6 +45,22 @@ func Branches(repo string) ([]string, error) {
 		return nil, nil
 	}
 	return strings.Split(out, "\n"), nil
+}
+
+// BranchHeads reads all local tips at once. Use full ref names because
+// Git can qualify a short branch name when a tag has the same name.
+func BranchHeads(repo string) (map[string]string, error) {
+	out, err := run(git(repo, "for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"))
+	if err != nil {
+		return nil, err
+	}
+	heads := make(map[string]string)
+	for row := range strings.SplitSeq(out, "\n") {
+		if ref, hash, ok := strings.Cut(row, " "); ok {
+			heads[strings.TrimPrefix(ref, "refs/heads/")] = hash
+		}
+	}
+	return heads, nil
 }
 
 func CurrentBranch(repo string) (string, error) {
@@ -95,6 +113,35 @@ func Dirty(worktree string) (bool, error) {
 		return false, err
 	}
 	return out != "", nil
+}
+
+// VerifyCheckout checks both the revision and tracked contents in one
+// porcelain read. Builds may create untracked reports or binaries. A
+// reviewer is expected to leave even untracked files alone.
+func VerifyCheckout(worktree, expected string, allowGenerated bool) error {
+	mode := "--untracked-files=normal"
+	if allowGenerated {
+		mode = "--untracked-files=no"
+	}
+	status, err := run(git(worktree, "status", "--porcelain=v2", "--branch", mode))
+	if err != nil {
+		return err
+	}
+	var correct, detached bool
+	for _, line := range strings.Split(status, "\n") {
+		switch {
+		case line == "# branch.oid "+expected:
+			correct = true
+		case line == "# branch.head (detached)":
+			detached = true
+		case !strings.HasPrefix(line, "# "):
+			return errors.New("the files changed during verification")
+		}
+	}
+	if !correct || !detached {
+		return errors.New("the checkout changed during verification")
+	}
+	return nil
 }
 
 // BranchCheckouts returns every worktree that has branch checked out.
@@ -243,8 +290,30 @@ func cherryPick(worktree, commit string) error {
 	if !underWorktrees(worktree) {
 		return fmt.Errorf("refusing to cherry-pick in %s", worktree)
 	}
-	_, err := run(git(worktree, "cherry-pick", "--no-edit", commit))
-	return err
+	// Leave unresolved files for the caller. Disable reuse of previously
+	// recorded resolutions: a different task needs its own decision.
+	pick := func(option string) error {
+		_, err := run(git(worktree, "-c", "rerere.enabled=false", "cherry-pick", "--no-edit", option, commit))
+		return err
+	}
+	err := pick("--empty=drop")
+	var usage *exec.ExitError
+	if errors.As(err, &usage) && usage.ExitCode() == 129 {
+		// Older Git versions support keeping, but not dropping, an
+		// already-applied change. PrepareLanding compares the trees.
+		err = pick("--keep-redundant-commits")
+	}
+	if err == nil {
+		return nil
+	}
+	files, inspectErr := UnmergedFiles(worktree)
+	if inspectErr != nil {
+		return fmt.Errorf("could not inspect the merge result: %w", inspectErr)
+	}
+	if len(files) == 0 {
+		return fmt.Errorf("could not apply the change in the private checkout: %w", err)
+	}
+	return &Conflict{Paths: files}
 }
 
 // CherryPickCandidate replays the full reviewed change when recreating a conflict for rework.
@@ -298,9 +367,18 @@ func PrepareLanding(repo, base, candidate, expected, mergeWorktree string) (stri
 	}
 	if err := cherryPick(mergeWorktree, patch); err != nil {
 		_ = CherryPickAbort(mergeWorktree)
-		return "", fmt.Errorf("%w: %v", ErrConflict, err)
+		return "", err
 	}
-	return Head(mergeWorktree)
+	head, err := Head(mergeWorktree)
+	if err != nil || head == expected {
+		return head, err
+	}
+	if same, err := SameTree(repo, head, expected); err != nil {
+		return "", err
+	} else if same {
+		return expected, nil
+	}
+	return head, nil
 }
 
 // NudgeBranch adds a commit with the same tree as the current tip and moves
@@ -486,6 +564,10 @@ func hooksDir(dir string) string {
 }
 
 func git(dir string, args ...string) *exec.Cmd {
+	return gitContext(context.Background(), dir, args...)
+}
+
+func gitContext(ctx context.Context, dir string, args ...string) *exec.Cmd {
 	hooks := hooksDir(dir)
 	_ = os.MkdirAll(hooks, 0o755)
 	all := append([]string{
@@ -495,7 +577,7 @@ func git(dir string, args ...string) *exec.Cmd {
 		"-c", "commit.gpgsign=false",
 		"-c", "core.hooksPath=" + hooks,
 	}, args...)
-	cmd := exec.Command("git", all...)
+	cmd := exec.CommandContext(ctx, "git", all...)
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=vibeQ",
 		"GIT_AUTHOR_EMAIL=vibeq@local",
@@ -548,6 +630,48 @@ func ChangedFiles(repo, base, commit string) ([]string, error) {
 // Check the rebuilt change for unresolved conflict markers, independently of
 // project whitespace preferences or whether the assistant staged the files.
 func CheckConflictResolution(repo, base, landing string) error {
-	_, err := run(git(repo, "-c", "core.whitespace=-trailing-space,-space-before-tab,-indent-with-non-tab,-tab-in-indent", "diff", "--check", base, landing))
+	_, err := run(git(repo, "-c", "core.whitespace=-trailing-space,-space-before-tab,-indent-with-non-tab,-tab-in-indent", "diff", "--no-ext-diff", "--no-textconv", "--check", base, landing, "--"))
 	return err
+}
+
+// ChangePreview reads a bounded, plain patch for the terminal. Disable
+// external diff drivers and text conversions even when a project sets them.
+func ChangePreview(repo, base, commit string) (string, error) {
+	return previewFiles(repo, base, commit)
+}
+
+// FilePreview treats a path obtained from Git as a literal filename. Even
+// filenames beginning with ':' or containing '*' can select just one file.
+func FilePreview(repo, base, commit, file string) (string, error) {
+	if file == "" || !objectID(base) || !objectID(commit) {
+		return "", errors.New("choose a file and two revisions to compare")
+	}
+	return previewFiles(repo, base, commit, file)
+}
+
+func previewFiles(repo, base, commit string, paths ...string) (string, error) {
+	const limit = 64 << 10
+	args := []string{"--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--no-color", "--no-renames", base, commit, "--"}
+	cmd := git(repo, append(args, paths...)...)
+	cmd.Env = append(cmd.Env, "GIT_NO_LAZY_FETCH=1", "GIT_OPTIONAL_LOCKS=0")
+	pipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", err
+	}
+	if err := cmd.Start(); err != nil {
+		return "", err
+	}
+	data, readErr := io.ReadAll(io.LimitReader(pipe, limit+1))
+	pipe.Close()
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return "", readErr
+	}
+	if len(data) > limit {
+		return string(data[:limit]) + "\n… Preview limited to 64 KiB.", nil
+	}
+	if waitErr != nil {
+		return "", waitErr
+	}
+	return string(data), nil
 }
